@@ -83,7 +83,7 @@ SANEAMENTO_SAIDA=runs/saida
 |---|---|
 | `CLAUDE_API_KEY` / `OPENAI_API_KEY` | chave do provedor do agente |
 | `SANEAMENTO_PROVEDOR` | `claude` ou `openai` (padrão `openai`) |
-| `CLAUDE_MODEL` / `OPENAI_MODEL` | modelo; padrão `claude-opus-5-5` / `gpt-5-mini` |
+| `CLAUDE_MODEL` / `OPENAI_MODEL` | modelo; padrão `claude-sonnet-5-5` / `gpt-5-mini` |
 | `SANEAMENTO_PREFIXOS` | pastas e prefixos que o agente pode usar, separados por vírgula (padrão: pasta atual) |
 | `SANEAMENTO_PDM` | PDM padrão, quando o pedido não indicar uma |
 | `SANEAMENTO_SAIDA` | pasta base de saída; cada sessão grava numa subpasta nova |
