@@ -38,7 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("sanear", help="saneia a base e grava o resultado (sem LLM)")
     s.add_argument("--entrada", required=True,
                    help="base .xlsx/.csv (local ou s3://) ou tabela athena://banco/tabela")
-    s.add_argument("--pdm", required=True, help="PDM .xlsx (local ou s3://)")
+    s.add_argument("--pdm", required=True,
+                   help="PDM .xlsx (local ou s3://) ou athena://banco[/prefixo]")
     s.add_argument("--saida", required=True, help="pasta ou prefixo de saida (local ou s3://)")
     s.add_argument("--banco-athena", help="publica as tabelas do resultado nesse banco do Athena")
     s.add_argument("--max-grupo", type=int, default=pipeline.Config.max_group)

@@ -1,1 +1,1 @@
-"""Saneamento: base -> ml-service -> regra 10 da PDM com guardrails -> arquivos de saida."""
+"""Saneamento: base -> normalizacao, classe e atributos da PDM -> regra 10 com guardrails -> saida."""

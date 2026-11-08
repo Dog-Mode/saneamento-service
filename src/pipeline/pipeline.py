@@ -1,8 +1,10 @@
 """Saneamento da base de materiais: le (local, S3 ou Athena), aplica a PDM e grava o resultado.
 
 Etapas:
-1. ler a base (xlsx, csv ou tabela do Athena) e a PDM (xlsx), com todos os valores como texto;
-2. preparar com o ml-service: normalizacao, classe da PDM, atributos extraidos e pendencias;
+1. ler a base (xlsx, csv ou tabela do Athena) e a PDM (xlsx ou tabelas do Athena), com todos os
+   valores como texto;
+2. preparar: normalizacao (normalize.py), classe da PDM (classify.py), atributos extraidos
+   (extract.py) e pendencias (quality.py);
 3. gerar pares candidatos (referencia, texto e atributos) e decidir cada par pela regra 10 da PDM;
 4. unir so com guardrails: a regra diz MESMO, a classe foi confirmada por regra (nao so pelo
    modelo), a uniao nao cria ponte (ligacao completa: todos os pares do grupo sao MESMO) e o grupo
@@ -27,13 +29,17 @@ from datetime import UTC, datetime
 import pandas as pd
 
 from src import __version__, storage
+from src.pipeline import candidates as cd
+from src.pipeline import classify, extract, normalize, quality
+from src.pipeline.pdm import SHEETS as PDM_SHEETS
+from src.pipeline.pdm import Pdm
+from src.pipeline.prepare import Prepared
+from src.pipeline.reference import record_views, rule10
 from src.storage import athena
 
 REQUIRED = ("CODIGO_MATERIAL", "DESCRICAO_LONGA")
 OPTIONAL = ("DESCRICAO_CURTA", "UNIDADE_MEDIDA", "NCM", "GRUPO_MERCADORIA", "FABRICANTE",
             "REFERENCIA_FABRICANTE", "STATUS", "DATA_ULTIMA_MOVIMENTACAO", "ESTOQUE_ATUAL")
-PDM_SHEETS = ("CLASSES", "ATRIBUTOS", "GRUPOS_MERCADORIA", "UNIDADES", "NCM_REFERENCIA",
-              "SUBSTANTIVOS_SOBRESSALENTES", "SUBSTANTIVOS_CONEXOES", "REGRAS_GERAIS")
 OUTPUTS = ("antes_depois.jsonl.gz", "base_sanitizada.xlsx", "log_decisoes.jsonl.gz",
            "manifest.json")
 GENESIS = "0" * 64
@@ -119,31 +125,44 @@ def validate_base(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def read_pdm(data: bytes):
-    from ml_service.pdm import Pdm
-
+def read_pdm(data: bytes) -> Pdm:
+    """PDM de uma planilha .xlsx com as abas de PDM_SHEETS."""
     xls = pd.ExcelFile(io.BytesIO(data))
     missing = [s for s in PDM_SHEETS if s not in xls.sheet_names]
     if missing:
         raise ValueError(f"Abas ausentes na PDM: {missing}")
-    pdm = Pdm({s: pd.read_excel(xls, sheet_name=s, dtype=str, keep_default_na=False,
-                                na_values=[""]) for s in PDM_SHEETS})
-    # o ml-service liga as listas de substantivos a estas classes
+    return check_pdm(Pdm({s: pd.read_excel(xls, sheet_name=s, dtype=str, keep_default_na=False,
+                                           na_values=[""]) for s in PDM_SHEETS}))
+
+
+def check_pdm(pdm: Pdm) -> Pdm:
+    # a classificacao liga as listas de substantivos a estas classes
     for cid, nouns in (("PDM110", pdm.spare_nouns), ("PDM050", pdm.fitting_nouns)):
         if nouns and cid not in pdm.classes:
             raise ValueError(f"A PDM tem lista de substantivos, mas nao a classe {cid}")
     return pdm
 
 
-# --- preparacao (ml-service) ----------------------------------------------------------------
-def prepare(base: pd.DataFrame, pdm):
-    """Mesmas etapas de ml_service.prepare_base, mas com a PDM recebida (sem snapshot local)."""
-    from ml_service import classify, extract, normalize, quality
-    from ml_service.prepare import Prepared
+def load_pdm(uri: str) -> tuple[Pdm, dict]:
+    """PDM de uma planilha (local ou s3://) ou das tabelas de um banco do Athena.
 
-    vocab = {c.noun for c in pdm.classes.values() if not c.noun.startswith("(")}
-    vocab |= {n.split()[0] for n in (*pdm.spare_nouns, *pdm.fitting_nouns)}
-    norm = normalize.normalize_base(base, vocab=tuple(sorted(vocab)))
+    No Athena (athena://banco ou athena://banco/prefixo), cada aba e uma tabela com o mesmo nome
+    em minusculas, com o prefixo na frente se houver: athena://materiais/pdm le pdm_classes,
+    pdm_atributos, pdm_substantivos_conexoes etc.
+    """
+    if athena.is_athena(uri):
+        sheets, qids = athena.read_tables(uri, PDM_SHEETS)
+        canonical = b"".join(sheets[s].to_csv(index=False).encode() for s in PDM_SHEETS)
+        return check_pdm(Pdm(sheets)), {"uri": uri, "sha256": sha256(canonical),
+                                        "consultas_athena": qids}
+    raw = storage.read(uri)
+    return read_pdm(raw), {"uri": uri, "sha256": sha256(raw)}
+
+
+# --- preparacao ---------------------------------------------------------------------------
+def prepare(base: pd.DataFrame, pdm: Pdm) -> Prepared:
+    """Normaliza, classifica, extrai e avalia cada registro com a PDM recebida."""
+    norm = normalize.normalize_base(base, vocab=normalize.noun_vocab(pdm))
     classes = classify.classify_frame(norm, pdm)
     unknown = classes["ID_PDM"].notna() & ~classes["ID_PDM"].isin(list(pdm.classes))
     classes.loc[unknown, ["ID_PDM", "CABECALHO_PDM"]] = None  # pista para classe fora da PDM
@@ -156,9 +175,7 @@ def prepare(base: pd.DataFrame, pdm):
 
 
 def candidate_pairs(prep, cfg: Config) -> list[tuple[str, str, str]]:
-    """(rid_a, rid_b, fontes) dos candidatos do ml-service + vinculos 'USAR COD' do ERP."""
-    from ml_service import candidates as cd
-
+    """(rid_a, rid_b, fontes) dos candidatos (candidates.py) + vinculos 'USAR COD' do ERP."""
     rec = prep.records.reset_index(drop=True)
     rec["ATRIBUTOS_TOKENS"] = rec["_record_id"].map(cd.attribute_tokens(prep.attributes, rec))
     found = {(a, b): f for a, b, f in cd.generate(rec, cd.CandidateConfig(
@@ -208,8 +225,6 @@ class Groups:
 
 def decide(prep, pdm, pairs, cfg: Config):
     """Decide cada par e une so o que passa pelos guardrails. Devolve grupos, log e revisao."""
-    from ml_service.reference import record_views, rule10
-
     views = record_views(prep)
     for rid, method in zip(prep.records["_record_id"], prep.records["CLASSE_METODO"],
                            strict=True):
@@ -366,8 +381,9 @@ def to_xlsx(sheets: dict[str, pd.DataFrame], resumo: dict) -> bytes:
 # --- orquestracao -------------------------------------------------------------------------
 def sanitize(entrada: str, pdm_uri: str, saida: str, cfg: Config | None = None,
              athena_db: str | None = None, sobrescrever: bool = False) -> dict:
-    """Le `entrada` (arquivo local, s3:// ou athena://banco/tabela) e a PDM, saneia e grava os
-    arquivos em `saida`. Com `athena_db`, tambem publica as tabelas no Athena (saida no S3).
+    """Le `entrada` (arquivo local, s3:// ou athena://banco/tabela) e a PDM (arquivo .xlsx ou
+    athena://banco[/prefixo]), saneia e grava os arquivos em `saida`. Com `athena_db`, tambem
+    publica as tabelas no Athena (saida no S3).
 
     Uma pasta com resultado anterior nao e sobrescrita (a menos que `sobrescrever`), para que
     nenhuma trilha de auditoria seja perdida.
@@ -381,8 +397,7 @@ def sanitize(entrada: str, pdm_uri: str, saida: str, cfg: Config | None = None,
     if not sobrescrever and storage.exists(storage.join(saida, "manifest.json")):
         raise FileExistsError(f"Ja existe um saneamento em {saida}; use outra pasta de saida")
     base, origem = load_base(entrada)
-    pdm_raw = storage.read(pdm_uri)
-    pdm = read_pdm(pdm_raw)
+    pdm, origem_pdm = load_pdm(pdm_uri)
     prep = prepare(base, pdm)
     pairs = candidate_pairs(prep, cfg)
     groups, log, review, counts, head = decide(prep, pdm, pairs, cfg)
@@ -410,8 +425,8 @@ def sanitize(entrada: str, pdm_uri: str, saida: str, cfg: Config | None = None,
         storage.write(storage.join(saida, name), data)
     tables = athena.register(athena_db, saida, sheets) if athena_db is not None else []
     manifest = {"iniciado_em": started, "gerado_em": now(),
-                "versao": __version__, "versoes_ml_service": prep.versions,
-                "entrada": origem, "pdm": {"uri": pdm_uri, "sha256": sha256(pdm_raw)},
+                "versao": __version__, "versoes_etapas": prep.versions,
+                "entrada": origem, "pdm": origem_pdm,
                 "config": cfg.__dict__, "resumo": resumo,
                 "log": {"decisoes": len(log), "hash_final": head},
                 "arquivos": {n: sha256(d) for n, d in files.items()},

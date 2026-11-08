@@ -1,9 +1,25 @@
 # Validação executada
 
 Data: 2026-11-08. Ambiente: Python 3.11.15 (uv), Linux, anthropic 1.17, openai 3.46, mcp 1.30,
-boto3 e moto 5.
+boto3 e moto 5, scikit-learn 1.9.1, rapidfuzz 3.14.6, pandas 3.1.1.
 
-## Testes automatizados
+## Versão 0.8: projeto independente
+
+Até a versão 0.7, a normalização, a classificação, a extração, os candidatos e a regra 10 vinham
+do pacote externo `ml-service` (`../ML-service`). Na 0.8, esses módulos estão em `src/pipeline/`,
+sem as partes que dependiam dos arquivos do `ml-service`: snapshot, partições e conjunto de
+treino. As versões das bibliotecas são as mesmas que já estavam travadas no `uv.lock`.
+
+- `uv run pytest`: 182 testes passaram. São os 35 de ponta a ponta, 145 trazidos do `ml-service`
+  para os módulos copiados e 2 novos para a PDM lida do Athena.
+- `uv run pytest -m dados`: passou em 2 min 3 s, com o mesmo resultado da 0.7 (23.554 → 21.129
+  materiais e 1.803 grupos), verificação válida e antes/depois coerente.
+- `uv run saneamento sanear` na base real, de local para local: 1 min 55 s. O resumo é igual ao
+  da 0.7: 269.190 pares decididos (3.202 MESMO, 206.114 DIFERENTE, 59.874 para revisão), 2.425
+  códigos absorvidos, nenhuma união bloqueada e 26 materiais sem classe confirmada. O
+  `verificar` deu resultado válido.
+
+## Testes automatizados (versão 0.7)
 
 `uv run pytest`: 35 testes passaram, com base e PDM sintéticas (6 materiais).
 
@@ -126,5 +142,4 @@ Os tempos variam com a carga da máquina: a mesma execução local levou de 1 a 
 - **S3, Athena e Glue reais da AWS:** só foram testados no moto, em memória e em rede. Credenciais,
   região, workgroup e permissões precisam ser conferidos no ambiente de produção. Tipos não texto
   na tabela de entrada (ex.: `codigo_material` numérico) não foram testados.
-- **Precisão das uniões:** falta medir no teste final congelado e numa auditoria humana de amostra
-  (cards M8 a M12 do ML-service).
+- **Precisão das uniões:** falta medir no teste final congelado e numa auditoria humana de amostra.

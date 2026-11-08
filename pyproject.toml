@@ -1,27 +1,26 @@
 [project]
 name = "saneamento-service"
-version = "0.7.0"
-description = "Agente e MCP que saneiam a base de materiais segundo a PDM: local, S3 ou Athena"
+version = "0.8.0"
+description = "Agente LLM e servidor MCP que saneiam a base de materiais segundo a PDM: local, S3 ou Athena"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
-    "mcp>=1.29,<2",
+    "anthropic>=1,<2",
     "boto3>=1.35",
+    "mcp>=1.29,<2",
+    "numpy>=2.4",
+    "openai>=3,<4",
     "openpyxl>=3.1",
     "pandas>=2.2",
-    "ml-service",
-    "openai>=3,<4",
     "pyarrow>=18",
     "python-dotenv>=1.0",
-    "anthropic>=1,<2",
+    "rapidfuzz>=3.14",
+    "scikit-learn>=1.9",
 ]
 
 [project.scripts]
 saneamento = "src.client:main"
 saneamento-mcp = "src.server:main"
-
-[tool.uv.sources]
-ml-service = { path = "../ML-service", editable = true }
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "moto[s3,athena,glue]>=5"]

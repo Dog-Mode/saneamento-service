@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 
 import boto3
 import pandas as pd
 import pytest
-from conftest import base_frame, pdm_bytes
+from conftest import COLUMNS, PDM, base_frame, pdm_bytes
 from mcp.shared.memory import create_connected_server_and_client_session
 from moto import mock_aws
 from moto.athena.models import QueryResults, athena_backends
@@ -18,6 +19,7 @@ from test_saneamento import check_result, sheets
 
 from src import client as cli
 from src.pipeline import pipeline
+from src.pipeline.pdm import SHEETS as PDM_SHEETS
 from src.storage import athena
 
 BUCKET, DB = "materiais", "materiais"
@@ -48,6 +50,33 @@ def aws(monkeypatch):
         boto3.client("glue").create_database(DatabaseInput={"Name": DB})
         queue_result(base_frame())
         yield s3
+
+
+def queue_pdm(prefix: str = "pdm") -> None:
+    """Cria no Glue uma tabela por aba da PDM e enfileira o SELECT de cada uma, na ordem lida."""
+    glue = boto3.client("glue")
+    for sheet in PDM_SHEETS:
+        glue.create_table(DatabaseName=DB, TableInput={"Name": f"{prefix}_{sheet.lower()}"})
+        queue_result(pd.DataFrame(PDM[sheet], columns=COLUMNS[sheet]))
+
+
+def test_pdm_no_athena(aws):
+    queue_pdm()
+    res = pipeline.sanitize(f"athena://{DB}/base_materiais", f"athena://{DB}/pdm", SAIDA)
+    assert res["materiais_sanitizados"] == 5
+    body = aws.get_object(Bucket=BUCKET, Key="saida/run1/base_sanitizada.xlsx")["Body"].read()
+    check_result(sheets(body))
+    manifest = json.loads(aws.get_object(Bucket=BUCKET, Key="saida/run1/manifest.json")["Body"]
+                          .read())
+    assert manifest["pdm"]["uri"] == f"athena://{DB}/pdm"
+    assert len(manifest["pdm"]["consultas_athena"]) == len(PDM_SHEETS)
+    assert pipeline.verify(SAIDA)["valido"]
+
+
+def test_pdm_no_athena_sem_todas_as_tabelas(aws):
+    boto3.client("glue").create_table(DatabaseName=DB, TableInput={"Name": "pdm_classes"})
+    with pytest.raises(ValueError, match="pdm_atributos"):
+        pipeline.load_pdm(f"athena://{DB}/pdm")
 
 
 def test_le_tabela_athena(aws):

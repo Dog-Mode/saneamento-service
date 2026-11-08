@@ -1,7 +1,8 @@
-"""Athena: le a base de uma tabela e publica o resultado como tabelas consultaveis.
+"""Athena: le a base e a PDM de tabelas e publica o resultado como tabelas consultaveis.
 
-Endereco de tabela: `athena://banco/tabela`. A leitura e um `SELECT *` na tabela (sem SQL livre);
-a publicacao grava Parquet no S3 e registra as tabelas no catalogo do Glue, que o Athena consulta.
+Endereco de tabela: `athena://banco/tabela`; da PDM: `athena://banco[/prefixo]` (uma tabela por
+aba). A leitura e um `SELECT *` em cada tabela (sem SQL livre); a publicacao grava Parquet no S3 e
+registra as tabelas no catalogo do Glue, que o Athena consulta.
 
 Configuracao por variaveis de ambiente (credenciais e regiao seguem a cadeia padrao da AWS):
 - ATHENA_WORKGROUP: workgroup das consultas (padrao `primary`);
@@ -90,6 +91,30 @@ def query(sql: str, database: str) -> tuple[pd.DataFrame, str]:
 def read_table(uri: str) -> tuple[pd.DataFrame, str]:
     db, table = parse(uri)
     return query(f'SELECT * FROM "{db}"."{table}"', db)
+
+
+def read_tables(uri: str, sheets: tuple[str, ...]) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """Abas de uma planilha guardadas como tabelas (usado pela PDM).
+
+    `athena://banco` le as tabelas classes, atributos...; `athena://banco/prefixo` le
+    prefixo_classes, prefixo_atributos... Devolve ({ABA: DataFrame}, ids das consultas).
+    """
+    db, _, prefix = uri[len(PREFIX):].strip("/").partition("/")
+    check_name(db)
+    if prefix:
+        check_name(prefix)
+    existing = {t.rsplit("/", 1)[-1] for t in list_tables(db)}
+    names = {s: f"{prefix}_{s.lower()}" if prefix else s.lower() for s in sheets}
+    missing = [t for t in names.values() if t not in existing]
+    if missing:
+        raise ValueError(f"Tabelas ausentes no banco {db} do Athena: {missing}")
+    out, qids = {}, []
+    for sheet, table in names.items():
+        df, qid = query(f'SELECT * FROM "{db}"."{table}"', db)
+        df.columns = [str(c).upper() for c in df.columns]
+        out[sheet] = df
+        qids.append(qid)
+    return out, qids
 
 
 def list_tables(database: str) -> list[str]:

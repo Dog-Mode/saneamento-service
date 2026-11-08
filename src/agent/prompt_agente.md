@@ -32,7 +32,8 @@ Por isso:
 1. Identifique no pedido:
    - entrada: planilha .xlsx ou .csv (caminho local ou s3://bucket/chave) ou tabela do Athena
      (athena://banco/tabela);
-   - PDM: planilha .xlsx;
+   - PDM: planilha .xlsx (caminho local ou s3://) ou tabelas do Athena (athena://banco ou
+     athena://banco/prefixo, uma tabela por aba);
    - pasta de saída;
    - se o resultado deve ser publicado num banco do Athena.
 

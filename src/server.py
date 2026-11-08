@@ -34,7 +34,8 @@ def sanear_arquivo(entrada: str, pdm: str, saida: str,
 
     entrada: planilha .xlsx ou .csv (caminho local ou s3://bucket/chave) ou tabela do Athena
     (athena://banco/tabela).
-    pdm: planilha .xlsx da PDM (padrao de cadastro), local ou s3://.
+    pdm: PDM (padrao de cadastro): planilha .xlsx (local ou s3://) ou tabelas do Athena
+    (athena://banco ou athena://banco/prefixo, uma tabela por aba: classes, atributos...).
     saida: pasta ou prefixo onde gravar base_sanitizada.xlsx, log_decisoes.jsonl.gz e
     manifest.json.
     banco_athena: opcional; publica as tabelas saneamento_base_sanitizada,
