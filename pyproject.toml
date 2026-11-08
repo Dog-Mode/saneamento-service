@@ -1,0 +1,49 @@
+[project]
+name = "saneamento-service"
+version = "0.7.0"
+description = "Agente e MCP que saneiam a base de materiais segundo a PDM: local, S3 ou Athena"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "mcp>=1.29,<2",
+    "boto3>=1.35",
+    "openpyxl>=3.1",
+    "pandas>=2.2",
+    "ml-service",
+    "openai>=3,<4",
+    "pyarrow>=18",
+    "python-dotenv>=1.0",
+    "anthropic>=1,<2",
+]
+
+[project.scripts]
+saneamento = "src.client:main"
+saneamento-mcp = "src.server:main"
+
+[tool.uv.sources]
+ml-service = { path = "../ML-service", editable = true }
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "moto[s3,athena,glue]>=5"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# testes com os arquivos reais de data/ (lentos) e com a API da OpenAI (custam) so rodam
+# quando pedidos: uv run pytest -m dados | -m openai | -m claude
+addopts = "-m 'not dados and not openai and not claude'"
+markers = [
+    "dados: usa os arquivos reais de data/ (cerca de 1 a 3 minutos)",
+    "openai: chama a API da OpenAI com a chave do .env (tem custo)",
+    "claude: chama a API da Anthropic com CLAUDE_API_KEY do .env (tem custo)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

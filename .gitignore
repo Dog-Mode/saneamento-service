@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Ambiente virtual (uv sync)
+.venv/
+
+# Segredos: chaves da OpenAI, Anthropic e AWS
+.env
+.env.*
+!.env.example
+
+# Ferramentas de teste e lint
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Saídas geradas a cada execução (saneamento e auditoria do agente)
+runs/
+
+# Planilhas de entrada, resultado e saídas em data/
+data/
+
+# Arquivos de lock do LibreOffice e do Excel
+.~lock.*#
+~$*
+
+# Editores e sistema
+.vscode/
+.idea/
+.DS_Store
