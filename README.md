@@ -276,3 +276,17 @@ uv run pytest -m openai    # agente com a OpenAI real (usa OPENAI_API_KEY; tem c
   permissões precisam ser conferidos no ambiente real.
 
 Detalhes dos testes e das execuções estão em [VALIDACAO.md](VALIDACAO.md).
+
+## Integracao autenticada pelo gateway
+
+A API e interna. Configure `INTERNAL_SERVICE_TOKEN` com o mesmo segredo do gateway. Toda rota,
+exceto `GET /health`, exige esse token, `X-User-Id` e `X-User-Role: cadastrista`. Sem token configurado,
+as rotas internas respondem 503; credenciais invalidas recebem 401/403. CORS fica vazio por padrao.
+O gateway verifica o access token Cognito e substitui os headers de identidade. O navegador fala
+com o proxy do frontend, configurado por GATEWAY_URL, nunca envia o segredo interno.
+As rotas abaixo de `/api` ficam disponiveis no gateway sob `/saneamento/api`.
+
+`docker build -t dogmode-saneamento .` cria o runtime Python 3.11 com dependencias travadas e usuario
+10001. O Compose do pai preserva uploads, saidas e auditoria no volume saneamento-data. O modo direto
+nao exige chave LLM. As operacoes de saneamento usam o espaco compartilhado dos usuarios User;
+este servico nao implementa isolamento entre empresas. A integracao AWS/S3 e o login estao pendentes.

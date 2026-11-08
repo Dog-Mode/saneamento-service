@@ -129,8 +129,8 @@ A auditoria do agente fica em `<auditoria>/<sessao>/eventos.jsonl` e `sessao.jso
 
 - Validado com o Claude real pela API, simulando o botão do front. Os detalhes estão em `VALIDACAO.md`.
 - S3, Athena e Glue só foram testados com o moto. **Nunca rodaram contra uma conta AWS real.**
-- A API HTTP não tem autenticação. Ela só deve ser alcançável pelo servidor do front, ou por trás do
-  gateway ou do `auth-service`.
+- A API HTTP exige INTERNAL_SERVICE_TOKEN e identidade User encaminhada pelo gateway.
+  Apenas GET /health e publico. Consulte README.md para a integracao autenticada.
 - A OpenAI real nunca rodou: a conta estava sem créditos.
 
 ## Próximos passos: ler a base e a PDM direto do S3 ou do Athena (sem enviar arquivo pelo front)

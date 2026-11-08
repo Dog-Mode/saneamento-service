@@ -14,9 +14,13 @@ from test_saneamento import check_result, sheets
 
 from src import api
 
+CABECALHOS = {"X-Internal-Token": "teste", "X-User-Id": "analista",
+              "X-User-Role": "cadastrista"}
+
 
 @pytest.fixture
 def ambiente(files, monkeypatch):
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "teste")
     monkeypatch.setenv("SANEAMENTO_PREFIXOS", str(files))
     monkeypatch.setenv("SANEAMENTO_SAIDA", str(files / "saida"))
     monkeypatch.setenv("SANEAMENTO_UPLOADS", str(files / "uploads"))
@@ -48,7 +52,7 @@ def test_saude(ambiente, monkeypatch):
     monkeypatch.setenv("SANEAMENTO_PROVEDOR", "claude")
     monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         r = c.get("/api/saude").json()
     assert r["status"] == "ok" and r["provedor_padrao"] == "claude"
     assert r["chave_configurada"] is False
@@ -56,7 +60,7 @@ def test_saude(ambiente, monkeypatch):
 
 
 def test_botao_sanitizar_modo_direto(ambiente):
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         base, pdm = enviar(c, ambiente / "base.xlsx"), enviar(c, ambiente / "pdm.xlsx")
         assert base.startswith(str(ambiente / "uploads")) and base.endswith("base.xlsx")
         r = c.post("/api/saneamentos", json={"entrada": base, "pdm": pdm, "modo": "direto"})
@@ -83,7 +87,7 @@ def test_botao_sanitizar_com_agente(ambiente):
                                            "justificativa": "sanear a base enviada"})),
         resposta("Concluído: 6 → 5 materiais."),
     ])
-    with TestClient(api.criar_app(cliente=fake)) as c:
+    with TestClient(api.criar_app(cliente=fake), headers=CABECALHOS) as c:
         base, pdm = enviar(c, ambiente / "base.xlsx"), enviar(c, ambiente / "pdm.xlsx")
         args = fake.roteiro[1].choices[0].message.tool_calls[0].function
         args.arguments = args.arguments.replace("BASE", base).replace("PDM", pdm)
@@ -102,7 +106,7 @@ def test_botao_sanitizar_com_agente(ambiente):
         assert all(e["ts"] and "prompt_sistema" not in e for e in ev)
         assert c.get(f"/api/saneamentos/{id_}/arquivos/log_decisoes.jsonl.gz").status_code == 200
     # outro processo do servidor (ou depois de reiniciar): le a sessao gravada na auditoria
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         depois = c.get(f"/api/saneamentos/{id_}").json()
         assert depois["status"] == "concluido" and len(depois["arquivos"]) == 4
         check_result(sheets(c.get(f"/api/saneamentos/{id_}/arquivos/base_sanitizada.xlsx")
@@ -110,7 +114,7 @@ def test_botao_sanitizar_com_agente(ambiente):
 
 
 def test_validacoes(ambiente, monkeypatch, tmp_path_factory):
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         assert c.post("/api/saneamentos", json={}).status_code == 422
         assert c.post("/api/saneamentos", json={"pedido": "x", "modo": "direto"}).status_code \
             == 422
@@ -131,14 +135,14 @@ def test_validacoes(ambiente, monkeypatch, tmp_path_factory):
         assert c.get(f"/api/saneamentos/{out['id']}/arquivos/segredo.txt").status_code == 404
     outra = tmp_path_factory.mktemp("outra")
     monkeypatch.setenv("SANEAMENTO_UPLOADS", str(outra))
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         r = c.post("/api/arquivos", files={"arquivo": ("a.xlsx", b"x")})
         assert r.status_code == 400 and "SANEAMENTO_PREFIXOS" in r.json()["detail"]
 
 
 def test_cors_para_o_front(ambiente, monkeypatch):
     monkeypatch.setenv("SANEAMENTO_CORS", "http://localhost:5173")
-    with TestClient(api.criar_app()) as c:
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         r = c.options("/api/saneamentos", headers={
             "Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
         assert r.headers["access-control-allow-origin"] == "http://localhost:5173"

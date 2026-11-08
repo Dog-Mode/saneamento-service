@@ -16,6 +16,7 @@ relativos valem a partir da pasta onde o servidor foi iniciado. Documentacao int
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -24,9 +25,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
 from src import __version__, storage
@@ -119,7 +120,32 @@ def criar_app(executar=agente.executar, cliente=None) -> FastAPI:
     os.environ.setdefault("SANEAMENTO_SAIDA", "runs/saida")
     app = FastAPI(title="saneamento-service", version=__version__,
                   description=__doc__.split("\n\n", 1)[1])
-    origens = [o.strip() for o in os.environ.get("SANEAMENTO_CORS", "*").split(",") if o.strip()]
+    token = os.environ.get("INTERNAL_SERVICE_TOKEN", "")
+
+    @app.middleware("http")
+    async def autenticar(request: Request, call_next):
+        if request.url.path == "/health" and request.method == "GET":
+            return await call_next(request)
+        if not token:
+            return JSONResponse({"erro": {"codigo": "AUTH_NAO_CONFIGURADA",
+                                "mensagem": "Servico indisponivel", "detalhes": []}},
+                                status_code=503)
+        recebido = request.headers.get("x-internal-token", "")
+        if not hmac.compare_digest(recebido.encode(), token.encode()):
+            return JSONResponse({"erro": {"codigo": "NAO_AUTENTICADO",
+                                "mensagem": "Autenticacao necessaria", "detalhes": []}},
+                                status_code=401)
+        if (request.headers.get("x-user-role") != "cadastrista"
+                or not request.headers.get("x-user-id", "").strip()):
+            return JSONResponse({"erro": {"codigo": "PROIBIDO",
+                                "mensagem": "Acesso negado", "detalhes": []}}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"status": "ok"}
+
+    origens = [o.strip() for o in os.environ.get("SANEAMENTO_CORS", "").split(",") if o.strip()]
     app.add_middleware(CORSMiddleware, allow_origins=origens, allow_methods=["*"],
                        allow_headers=["*"])
     execucoes: dict[str, Execucao] = {}
