@@ -234,3 +234,17 @@ def test_job_em_execucao_mantem_heartbeat_e_recupera_cancelamento(ambiente, monk
     with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         out = c.get(f"/api/saneamentos/{id_}").json()
         assert out["status"] == "interrompido"
+
+
+def test_approval_uses_trusted_identity_and_rejects_stale_run(ambiente, monkeypatch):
+    monkeypatch.setenv("SANEAMENTO_VIGENTE", str(ambiente / "vigente"))
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
+        created = c.post("/api/saneamentos", json={"entrada": str(ambiente / "base.xlsx"), "pdm": str(ambiente / "pdm.xlsx"), "modo": "direto"})
+        result = esperar(c, created.json()["id"])
+        assert result["status"] == "concluido"
+        uri = f"/api/saneamentos/{result['id']}/aprovar"
+        response = c.post(uri, json={"observacao": "Revisado", "aprovado_por": "forged-user"})
+        assert response.status_code == 200
+        assert response.json()["aprovado_por"] == "analista"
+        assert c.post(uri, json={}).status_code == 409
+        assert c.get("/api/vigente").json()["vigente"]["versao"] == 1
