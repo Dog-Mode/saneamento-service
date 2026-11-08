@@ -580,3 +580,7 @@ Todas são obrigatórias e têm as colunas em `string`. Para usar, libere `athen
 `SANEAMENTO_PREFIXOS`. Defina também `ATHENA_OUTPUT` e dê ao papel as permissões de Athena
 (`StartQueryExecution`, `GetQueryExecution`, `GetQueryResults` e `StopQueryExecution`) e de Glue
 (`GetDatabase`, `GetTables` e `GetTable`).
+
+## Shared S3 runtime integration
+
+HTTP `GET /api/fontes` selects the approved current base, falling back to the latest original; PDM stays read-only. `SANEAMENTO_ENVIO_ARQUIVOS=0` disables uploads. The pipeline exports the 15-column UTF-8 semicolon CSV and code map with manifest hashes. Stock is preserved from the survivor, never summed without an approved rule. `POST /api/saneamentos/{id}/aprovar` requires a completed verified run, uses the authenticated identity, and promotes an immutable version with compare-and-swap against the base captured at job creation. `GET /api/vigente` exposes the pointer and ETag. `POST /api/consolidacoes` consumes immutable approved-registration objects, records their exact hashes, rejects reused/absorbed codes, and advances the pointer conditionally. Local and S3 stores support these checks. Concurrent stale approvals return409. These implementations supersede the earlier pending-state inventory; live verification is recorded in the parent integration task.
