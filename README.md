@@ -83,7 +83,7 @@ SANEAMENTO_SAIDA=runs/saida
 |---|---|
 | `CLAUDE_API_KEY` / `OPENAI_API_KEY` | chave do provedor do agente |
 | `SANEAMENTO_PROVEDOR` | `claude` ou `openai` (padrão `openai`) |
-| `CLAUDE_MODEL` / `OPENAI_MODEL` | modelo; padrão `claude-opus-5-5` / `gpt-5-mini` |
+| `CLAUDE_MODEL` / `OPENAI_MODEL` | modelo; padrão `claude-sonnet-5-5` / `gpt-5-mini` |
 | `SANEAMENTO_PREFIXOS` | pastas e prefixos que o agente pode usar, separados por vírgula (padrão: pasta atual) |
 | `SANEAMENTO_PDM` | PDM padrão, quando o pedido não indicar uma |
 | `SANEAMENTO_SAIDA` | pasta base de saída; cada sessão grava numa subpasta nova |
@@ -276,3 +276,41 @@ uv run pytest -m openai    # agente com a OpenAI real (usa OPENAI_API_KEY; tem c
   permissões precisam ser conferidos no ambiente real.
 
 Detalhes dos testes e das execuções estão em [VALIDACAO.md](VALIDACAO.md).
+
+## Integracao autenticada pelo gateway
+
+A API e interna. Configure `INTERNAL_SERVICE_TOKEN` com o mesmo segredo do gateway. Toda rota,
+exceto `GET /health`, exige esse token, `X-User-Id` e `X-User-Role: cadastrista`. Sem token configurado,
+as rotas internas respondem 503; credenciais invalidas recebem 401/403. CORS fica vazio por padrao.
+O gateway verifica o access token Cognito e substitui os headers de identidade. O navegador fala
+com o proxy do frontend, configurado por GATEWAY_URL, nunca envia o segredo interno.
+As rotas abaixo de `/api` ficam disponiveis no gateway sob `/saneamento/api`.
+
+`docker build -t dogmode-saneamento .` cria o runtime Python 3.11 com dependencias travadas e usuario
+10001. O Compose do pai preserva uploads, saidas e auditoria no volume saneamento-data. O modo direto
+nao exige chave LLM. As operacoes de saneamento usam o espaco compartilhado dos usuarios User;
+este servico nao implementa isolamento entre empresas. A integracao AWS/S3 e o login estao pendentes.
+
+
+## Recuperacao de execucoes HTTP
+
+A API grava registros versionados em `SANEAMENTO_AUDITORIA/_http/<sessao>.json`, pelo mesmo adapter
+local/S3 da auditoria. A reserva inicial e exclusiva e precisa ser persistida antes do202.
+Heartbeat a cada30s; outro processo pode consultar uma execucao ativa sem interrompe-la durante
+rolling deploy. Sem heartbeat por120s, a consulta informa `interrompido`. O encerramento normal
+persiste a interrupcao. Execucoes nao sao retomadas ou reenviadas ao LLM automaticamente.
+
+Status final, historico e links de resultado de ambos os modos sobrevivem ao restart. Uma falha
+de persistencia retorna503, sem fingir ausencia ou conclusao; erros de job sao genericos nas
+respostas HTTP. A auditoria original do agente permanece privada e conserva seus registros.
+Arquivos de execucoes interrompidas podem ser propostas parciais; nao sao publicados como base
+mestra. O trabalho de CPU em thread pode continuar durante o desligamento ate o processo terminar.
+
+Nao ha fila distribuida ou replay automatico. O limite de execucoes e por processo; duas tasks
+durante rollout podem processar propostas distintas. A listagem retorna o historico completo do
+workspace compartilhado; paginacao sera necessaria quando o historico crescer.
+
+Verificacao local:210 testes sem credenciais passaram, incluindo reserva local/S3, corrupcao,
+lease ativo/expirado, shutdown, recuperacao dos dois modos, falhas de persistencia e autenticacao.
+Reserva condicional, recuperacao e criptografia tambem foram verificadas no S3 real; somente
+o registro sintetico e suas versoes foram removidos. Isso nao valida a futura task role ECS.

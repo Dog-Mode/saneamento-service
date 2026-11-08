@@ -12,7 +12,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-PADRAO = {"openai": "gpt-5-mini", "claude": "claude-opus-5-5"}
+PADRAO = {"openai": "gpt-5-mini", "claude": "claude-sonnet-5-5"}
 VARIAVEL_MODELO = {"openai": "OPENAI_MODEL", "claude": "CLAUDE_MODEL"}
 # chaves de API nunca sao repassadas ao servidor MCP
 CHAVES = ("OPENAI_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")

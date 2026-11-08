@@ -41,7 +41,11 @@ REQUIRED = ("CODIGO_MATERIAL", "DESCRICAO_LONGA")
 OPTIONAL = ("DESCRICAO_CURTA", "UNIDADE_MEDIDA", "NCM", "GRUPO_MERCADORIA", "FABRICANTE",
             "REFERENCIA_FABRICANTE", "STATUS", "DATA_ULTIMA_MOVIMENTACAO", "ESTOQUE_ATUAL")
 OUTPUTS = ("antes_depois.jsonl.gz", "base_sanitizada.xlsx", "log_decisoes.jsonl.gz",
-           "manifest.json")
+           "manifest.json", "base_materiais.csv", "mapa_codigos.csv")
+MATERIAL_COLUMNS = ("CODIGO_MATERIAL", "DESCRICAO_CURTA", "DESCRICAO_LONGA", "UNIDADE_MEDIDA",
+                    "NCM", "GRUPO_MERCADORIA", "FABRICANTE", "REFERENCIA_FABRICANTE", "CENTRO",
+                    "STATUS", "DATA_CRIACAO", "USUARIO_CRIACAO", "DATA_ULTIMA_MOVIMENTACAO",
+                    "ESTOQUE_ATUAL", "PRECO_MEDIO_UNITARIO")
 GENESIS = "0" * 64
 
 
@@ -361,6 +365,27 @@ def build_outputs(prep, pdm, groups: Groups, review, original_cols: list[str]
             "REVISAO": rev}, changes
 
 
+def material_csv(sheets: dict[str, pd.DataFrame], original: pd.DataFrame) -> bytes:
+    """Layout original; estoque e preco permanecem os do sobrevivente, sem soma inferida."""
+    originals = original.set_index("CODIGO_MATERIAL").to_dict("index")
+    rows = []
+    for proposed in sheets["BASE_SANITIZADA"].to_dict("records"):
+        code = proposed["CODIGO_SUGERIDO"]
+        row = {column: originals[code].get(column) for column in MATERIAL_COLUMNS}
+        description = proposed["DESCRICAO_PADRAO_PDM"]
+        short = " ".join(part.split(": ", 1)[-1] for part in description.split("; "))
+        if len(short) > 40:
+            cut = short[:41].rfind(" ")
+            short = short[:cut if cut > 0 else 40].rstrip()
+        row.update(CODIGO_MATERIAL=code, DESCRICAO_CURTA=short, DESCRICAO_LONGA=description,
+                   UNIDADE_MEDIDA=proposed["UNIDADE_PDM"] or proposed["UNIDADE_ORIGINAL"],
+                   NCM=proposed["NCM"], FABRICANTE=proposed["FABRICANTE"],
+                   REFERENCIA_FABRICANTE=proposed["REFERENCIA_FABRICANTE"],
+                   GRUPO_MERCADORIA=proposed["GRUPO_MERCADORIA_PDM"] or row["GRUPO_MERCADORIA"])
+        rows.append(row)
+    return pd.DataFrame(rows, columns=MATERIAL_COLUMNS).to_csv(index=False, sep=";").encode()
+
+
 def _excel_safe(df: pd.DataFrame) -> pd.DataFrame:
     """Texto que comeca com = + - @ viraria formula no Excel: prefixa com apostrofo."""
     def fix(v):
@@ -419,10 +444,14 @@ def sanitize(entrada: str, pdm_uri: str, saida: str, cfg: Config | None = None,
              "antes_depois.jsonl.gz": jsonl_gz([json.dumps(c, ensure_ascii=False, default=str)
                                                 for c in changes]),
              "log_decisoes.jsonl.gz": jsonl_gz(log)}
+    files["base_materiais.csv"] = material_csv(sheets, base)
+    files["mapa_codigos.csv"] = sheets["MAPA_CODIGOS"].to_csv(index=False, sep=";").encode()
+    resumo["estoque"] = "Mantido o estoque do sobrevivente; totais do grupo exigem revisao humana."
     if athena_db is not None:
         files |= athena.parquet_files(sheets)
+    publish_file = storage.write if sobrescrever else storage.create
     for name, data in files.items():
-        storage.write(storage.join(saida, name), data)
+        publish_file(storage.join(saida, name), data)
     tables = athena.register(athena_db, saida, sheets) if athena_db is not None else []
     manifest = {"iniciado_em": started, "gerado_em": now(),
                 "versao": __version__, "versoes_etapas": prep.versions,
@@ -434,7 +463,7 @@ def sanitize(entrada: str, pdm_uri: str, saida: str, cfg: Config | None = None,
                 "observacao": "consolidacoes sao propostas para revisao humana; a base original "
                               "nao foi alterada"}
     raw_manifest = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
-    storage.write(storage.join(saida, "manifest.json"), raw_manifest)
+    publish_file(storage.join(saida, "manifest.json"), raw_manifest)
     return {**resumo, "segundos": round(time.perf_counter() - t0, 1), "entrada": origem,
             "saida": saida, "manifesto_sha256": sha256(raw_manifest),
             "arquivos": {storage.join(saida, n): h for n, h in manifest["arquivos"].items()},

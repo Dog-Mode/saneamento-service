@@ -213,3 +213,18 @@ def test_servidor_mcp(s3, monkeypatch):
     assert not ok.isError and ok.structuredContent["materiais_sanitizados"] == 5
     assert check.structuredContent["valido"]
     assert denied.isError and "fora dos prefixos" in denied.content[0].text
+
+
+def test_exchange_csv_keeps_layout_identity_and_survivor_metadata(files):
+    output = str(files / "exchange")
+    pipeline.sanitize(str(files / "base.xlsx"), str(files / "pdm.xlsx"), output)
+    raw = storage.read(storage.join(output, "base_materiais.csv"))
+    assert tuple(raw.decode().splitlines()[0].split(";")) == pipeline.MATERIAL_COLUMNS
+    rows = pipeline.read_base(raw, "base_materiais.csv")
+    assert len(rows) == 5
+    assert rows["CODIGO_MATERIAL"].is_unique
+    assert "101" not in set(rows["CODIGO_MATERIAL"])
+    assert rows["DESCRICAO_CURTA"].str.len().max() <= 40
+    pipeline.sanitize(storage.join(output, "base_materiais.csv"), str(files / "pdm.xlsx"),
+                      str(files / "again"))
+    assert pipeline.verify(str(files / "again"))["valido"]
