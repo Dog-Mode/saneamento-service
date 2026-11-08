@@ -378,7 +378,6 @@ def material_csv(sheets: dict[str, pd.DataFrame], original: pd.DataFrame) -> byt
             cut = short[:41].rfind(" ")
             short = short[:cut if cut > 0 else 40].rstrip()
         row.update(CODIGO_MATERIAL=code, DESCRICAO_CURTA=short, DESCRICAO_LONGA=description,
-                   UNIDADE_MEDIDA=proposed["UNIDADE_PDM"] or proposed["UNIDADE_ORIGINAL"],
                    NCM=proposed["NCM"], FABRICANTE=proposed["FABRICANTE"],
                    REFERENCIA_FABRICANTE=proposed["REFERENCIA_FABRICANTE"],
                    GRUPO_MERCADORIA=proposed["GRUPO_MERCADORIA_PDM"] or row["GRUPO_MERCADORIA"])
