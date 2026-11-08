@@ -35,9 +35,9 @@ allowlists and frontend parsers. The proposed new endpoints below are not implem
   That internal archive is **not** the shared current CSV or a new input format for Saneamento.
   The registration publisher and shared-current-state synchronization remain part of DogMode#78.
 - Cognito public login is deployed and verified. Local protected routing/container checks passed;
-  real service S3 runs, current-base approval and registration consolidation remain unverified/unimplemented.
+  real S3 reading/output verification passed; current-base approval and registration consolidation remain unimplemented.
 - Compose currently persists local Saneamento output in `saneamento-data`. Source workbooks are
-  gitignored under `data/`; they are absent in this checkout and the inspected project bucket is empty.
+  gitignored under `data/`; the three original challenge workbooks are present and uploaded to private S3 keys.
 - IAM examples are a target per-service boundary. Containers in the same ECS task share one task role;
   that arrangement cannot claim per-container IAM isolation.
 
