@@ -7,6 +7,7 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
     "anthropic>=1,<2",
     "boto3>=1.35",
+    "fastapi>=0.115",
     "mcp>=1.29,<2",
     "numpy>=2.4",
     "openai>=3,<4",
@@ -14,13 +15,16 @@ dependencies = [
     "pandas>=2.2",
     "pyarrow>=18",
     "python-dotenv>=1.0",
+    "python-multipart>=0.0.9",
     "rapidfuzz>=3.14",
     "scikit-learn>=1.9",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
 saneamento = "src.client:main"
 saneamento-mcp = "src.server:main"
+saneamento-api = "src.api:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "moto[s3,athena,glue]>=5"]

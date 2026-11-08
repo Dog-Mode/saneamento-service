@@ -1,0 +1,301 @@
+"""API HTTP para o front: o botao "Sanitizar" chama POST /api/saneamentos e o agente roda.
+
+Fluxo do front:
+1. POST /api/arquivos (multipart, campo `arquivo`) envia a base e a PDM; cada resposta traz o
+   `caminho` do arquivo no servidor;
+2. POST /api/saneamentos com {"entrada": <caminho da base>, "pdm": <caminho da PDM>} ou com um
+   `pedido` em texto. A resposta (202) traz o `id` e nao espera o saneamento terminar;
+3. GET /api/saneamentos/{id} a cada poucos segundos, ate `status` ser concluido, interrompido ou
+   erro. GET /api/saneamentos/{id}/eventos mostra os passos do agente ate agora;
+4. GET /api/saneamentos/{id}/arquivos/base_sanitizada.xlsx baixa o resultado.
+
+O `id` e o mesmo da sessao do agente: a auditoria fica em <SANEAMENTO_AUDITORIA>/<id>/. Os caminhos
+relativos valem a partir da pasta onde o servidor foi iniciado. Documentacao interativa em /docs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import unicodedata
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel, Field, model_validator
+
+from src import __version__, storage
+from src.agent import agente
+from src.pipeline import pipeline
+
+EXTENSOES = (".xlsx", ".csv")
+MAX_UPLOAD = 50 * 1024 * 1024  # bytes por arquivo
+TIPOS = {".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+         ".gz": "application/gzip", ".json": "application/json"}
+FINAIS = ("concluido", "interrompido", "erro")
+CHAVES = {"claude": ("CLAUDE_API_KEY", "ANTHROPIC_API_KEY"), "openai": ("OPENAI_API_KEY",)}
+# campos dos eventos da auditoria que vao para o front (o prompt e os resultados inteiros nao)
+CAMPOS_EVENTO = ("seq", "ts", "tipo", "ferramenta", "argumentos", "justificativa", "texto",
+                 "motivo", "erro", "duracao_s", "antes", "depois", "status", "resposta_final")
+
+
+class PedidoSaneamento(BaseModel):
+    pedido: str | None = Field(None, description="Texto livre para o agente, ex.: 'Saneie a "
+                                                 "base de materiais da pasta data'.")
+    entrada: str | None = Field(None, description="Base: caminho (ex.: o de POST /api/arquivos), "
+                                                  "s3://bucket/chave ou athena://banco/tabela.")
+    pdm: str | None = Field(None, description="PDM: caminho, s3://bucket/chave ou "
+                                              "athena://banco[/prefixo]. Padrao: SANEAMENTO_PDM.")
+    provedor: Literal["claude", "openai"] | None = Field(
+        None, description="Modelo do agente. Padrao: SANEAMENTO_PROVEDOR.")
+    modo: Literal["agente", "direto"] = Field(
+        "agente", description="agente: o LLM escolhe os arquivos e chama as ferramentas MCP; "
+                              "direto: saneia `entrada` com a `pdm`, sem LLM.")
+
+    @model_validator(mode="after")
+    def _algo_para_fazer(self) -> PedidoSaneamento:
+        if not (self.pedido or "").strip() and not self.entrada:
+            raise ValueError("informe `pedido` ou `entrada`")
+        if self.modo == "direto" and not self.entrada:
+            raise ValueError("o modo direto precisa de `entrada`")
+        return self
+
+    def texto(self) -> str:
+        """Pedido para o agente: o texto recebido ou um montado com a entrada e a PDM."""
+        if (self.pedido or "").strip():
+            return self.pedido.strip()
+        return f"Saneie a base de materiais {self.entrada}" + (
+            f" usando a PDM {self.pdm}." if self.pdm else ".")
+
+
+@dataclass
+class Execucao:
+    id: str
+    modo: str
+    pedido: str
+    status: str = "na_fila"  # na_fila | executando | concluido | interrompido | erro
+    criado_em: str = field(default_factory=pipeline.now)
+    iniciado_em: str | None = None
+    terminado_em: str | None = None
+    resposta: str | None = None
+    saneamentos: list[dict] = field(default_factory=list)  # antes, depois e verificacao
+    auditoria: str | None = None
+    erro: str | None = None
+
+    @property
+    def saida(self) -> str | None:
+        saidas = [s["depois"]["saida"] for s in self.saneamentos
+                  if (s.get("depois") or {}).get("saida")]
+        return saidas[-1] if saidas else None
+
+
+def _nome_seguro(nome: str) -> str:
+    nome = unicodedata.normalize("NFKD", os.path.basename(nome)).encode("ascii", "ignore").decode()
+    nome = re.sub(r"[^A-Za-z0-9._-]+", "_", nome).strip("._")
+    return nome or "arquivo"
+
+
+def _resumo(ex: Execucao) -> str | None:
+    """Resposta do modo direto, no mesmo formato curto do agente."""
+    if not ex.saneamentos:
+        return None
+    s = ex.saneamentos[-1]
+    a, d = s["antes"], s["depois"]
+    valido = "valida" if s["verificacao"]["valido"] else "NAO valida"
+    return (f"Concluido: {a['materiais']} -> {d['materiais']} materiais; "
+            f"{d['grupos_consolidados']} grupos consolidados; {d['pares_para_revisao']} pares "
+            f"para revisao humana. Verificacao {valido}. Resultado em {d['saida']}. As "
+            "consolidacoes sao propostas e precisam de aprovacao humana.")
+
+
+def criar_app(executar=agente.executar, cliente=None) -> FastAPI:
+    """App FastAPI. `executar` e `cliente` existem para os testes trocarem o agente e o LLM."""
+    # sem pasta de saida configurada, o agente pergunta em vez de sanear; o botao precisa de uma
+    os.environ.setdefault("SANEAMENTO_SAIDA", "runs/saida")
+    app = FastAPI(title="saneamento-service", version=__version__,
+                  description=__doc__.split("\n\n", 1)[1])
+    origens = [o.strip() for o in os.environ.get("SANEAMENTO_CORS", "*").split(",") if o.strip()]
+    app.add_middleware(CORSMiddleware, allow_origins=origens, allow_methods=["*"],
+                       allow_headers=["*"])
+    execucoes: dict[str, Execucao] = {}
+    tarefas: set[asyncio.Task] = set()
+    estado: dict = {}
+
+    def limite() -> asyncio.Semaphore:  # criado no loop do servidor, na primeira execucao
+        if "limite" not in estado:
+            estado["limite"] = asyncio.Semaphore(
+                max(1, int(os.environ.get("SANEAMENTO_MAX_EXECUCOES", "1"))))
+        return estado["limite"]
+
+    def visao(ex: Execucao) -> dict:
+        d = asdict(ex)
+        pronto = ex.status in FINAIS and ex.saida
+        d["arquivos"] = [{"nome": n, "url": f"/api/saneamentos/{ex.id}/arquivos/{n}"}
+                         for n in pipeline.OUTPUTS] if pronto else []
+        return d
+
+    def buscar(id_: str) -> Execucao:
+        if id_ in execucoes:
+            return execucoes[id_]
+        if not agente.SESSAO_RE.fullmatch(id_):
+            raise HTTPException(404, "saneamento nao encontrado")
+        # sessao de outra execucao do servidor ou da linha de comando: le a auditoria gravada
+        prefixo = storage.join(agente.auditoria_padrao(), id_)
+        try:
+            r = json.loads(storage.read(storage.join(prefixo, "sessao.json")))
+        except Exception:  # noqa: BLE001 - ausente ou ilegivel: para o front, nao existe
+            raise HTTPException(404, "saneamento nao encontrado") from None
+        return Execucao(id=id_, modo="agente", pedido=r.get("pedido", ""),
+                        status=r.get("status", "erro"), criado_em=r.get("inicio", ""),
+                        iniciado_em=r.get("inicio"), terminado_em=r.get("fim"),
+                        resposta=r.get("resposta_final"), saneamentos=r.get("saneamentos", []),
+                        auditoria=prefixo)
+
+    async def rodar(ex: Execucao, p: PedidoSaneamento) -> None:
+        async with limite():
+            ex.status, ex.iniciado_em = "executando", pipeline.now()
+            try:
+                if ex.modo == "agente":
+                    extra = {"cliente": cliente} if cliente is not None else {}
+                    out = await executar(ex.pedido, provedor=p.provedor, sessao=ex.id, **extra)
+                    ex.status, ex.resposta = out["status"], out["resposta"]
+                    ex.saneamentos, ex.auditoria = out["saneamentos"], out["auditoria"]
+                else:
+                    await rodar_direto(ex, p)
+            except Exception as e:  # noqa: BLE001 - o erro vai para o front
+                ex.status, ex.erro = "erro", f"{type(e).__name__}: {e}"
+            finally:
+                ex.terminado_em = pipeline.now()
+
+    async def rodar_direto(ex: Execucao, p: PedidoSaneamento) -> None:
+        pdm = p.pdm or os.environ.get("SANEAMENTO_PDM")
+        if not pdm:
+            raise ValueError("informe `pdm` ou configure SANEAMENTO_PDM")
+        saida = storage.join(os.environ["SANEAMENTO_SAIDA"], ex.id)
+        prefixos = storage.allowed_prefixes()
+        for uri in (p.entrada, pdm, saida):  # mesma regra do servidor MCP
+            storage.check_allowed(uri, prefixos)
+        res = await asyncio.to_thread(pipeline.sanitize, p.entrada, pdm, saida)
+        verif = await asyncio.to_thread(pipeline.verify, saida)
+        ex.saneamentos = [{**agente.antes_depois(res), "verificacao": {
+            k: verif.get(k) for k in ("valido", "problemas", "decisoes")}}]
+        ex.status = "concluido" if verif["valido"] else "erro"
+        ex.resposta = _resumo(ex)
+
+    @app.get("/api/saude")
+    def saude() -> dict:
+        """Situacao do servidor e se ha chave de API para o provedor padrao."""
+        provedor = os.environ.get("SANEAMENTO_PROVEDOR", "openai")
+        return {"status": "ok", "versao": __version__, "provedor_padrao": provedor,
+                "chave_configurada": any(os.environ.get(k) for k in CHAVES.get(provedor, ())),
+                "saida": os.environ["SANEAMENTO_SAIDA"],
+                "prefixos_permitidos": storage.allowed_prefixes()}
+
+    @app.post("/api/arquivos", status_code=201)
+    async def enviar_arquivo(arquivo: Annotated[UploadFile, File()]) -> dict:
+        """Guarda uma planilha (.xlsx ou .csv) em SANEAMENTO_UPLOADS e devolve o caminho."""
+        nome = _nome_seguro(arquivo.filename or "")
+        if not nome.lower().endswith(EXTENSOES):
+            raise HTTPException(400, "envie uma planilha .xlsx ou .csv")
+        dados = await arquivo.read(MAX_UPLOAD + 1)
+        if not dados:
+            raise HTTPException(400, "arquivo vazio")
+        if len(dados) > MAX_UPLOAD:
+            raise HTTPException(413, f"arquivo maior que {MAX_UPLOAD // 2**20} MB")
+        pasta = os.environ.get("SANEAMENTO_UPLOADS", "runs/uploads")
+        destino = storage.join(storage.join(pasta, uuid.uuid4().hex[:12]), nome)
+        try:
+            storage.check_allowed(destino, storage.allowed_prefixes())
+        except PermissionError:
+            raise HTTPException(400, f"a pasta de uploads ({pasta}) nao esta em "
+                                     "SANEAMENTO_PREFIXOS") from None
+        await asyncio.to_thread(storage.write, destino, dados)
+        return {"caminho": destino, "nome": arquivo.filename, "bytes": len(dados)}
+
+    @app.post("/api/saneamentos", status_code=202)
+    async def iniciar(p: PedidoSaneamento) -> dict:
+        """Inicia um saneamento em segundo plano. E o que o botao "Sanitizar" chama."""
+        ex = Execucao(id=agente.nova_sessao(), modo=p.modo, pedido=p.texto())
+        if p.modo == "agente":
+            ex.auditoria = storage.join(agente.auditoria_padrao(), ex.id)
+        execucoes[ex.id] = ex
+        tarefa = asyncio.create_task(rodar(ex, p))
+        tarefas.add(tarefa)
+        tarefa.add_done_callback(tarefas.discard)
+        return visao(ex)
+
+    @app.get("/api/saneamentos")
+    def listar() -> list[dict]:
+        """Saneamentos iniciados desde que o servidor subiu, do mais recente ao mais antigo."""
+        return [visao(e) for e in sorted(execucoes.values(), key=lambda e: e.criado_em,
+                                         reverse=True)]
+
+    @app.get("/api/saneamentos/{id}")
+    def consultar(id: str) -> dict:
+        """Situacao, resposta do agente, antes e depois, e links dos arquivos quando terminar."""
+        return visao(buscar(id))
+
+    @app.get("/api/saneamentos/{id}/eventos")
+    def eventos(id: str) -> list[dict]:
+        """Passos do agente ate agora, com horario (vazio no modo direto ou antes de comecar)."""
+        ex = buscar(id)
+        if ex.auditoria is None:
+            return []
+        try:
+            linhas = storage.read(storage.join(ex.auditoria, "eventos.jsonl")).decode()
+        except Exception:  # noqa: BLE001 - a sessao ainda nao gravou o primeiro evento
+            return []
+        out = []
+        for linha in linhas.splitlines():
+            e = json.loads(linha)
+            d = {k: e[k] for k in CAMPOS_EVENTO if e.get(k) is not None}
+            if e.get("chamadas"):
+                d["chamadas"] = [c["ferramenta"] for c in e["chamadas"]]
+            out.append(d)
+        return out
+
+    @app.get("/api/saneamentos/{id}/arquivos/{nome}")
+    def baixar(id: str, nome: str) -> Response:
+        """Baixa um arquivo da saida: base_sanitizada.xlsx, log_decisoes.jsonl.gz..."""
+        if nome not in pipeline.OUTPUTS:
+            raise HTTPException(404, f"arquivo desconhecido; use um de {list(pipeline.OUTPUTS)}")
+        ex = buscar(id)
+        if ex.saida is None:
+            raise HTTPException(404, "este saneamento ainda nao tem resultado")
+        try:
+            dados = storage.read(storage.join(ex.saida, nome))
+        except Exception:  # noqa: BLE001 - apagado ou inacessivel
+            raise HTTPException(404, "arquivo nao encontrado na saida") from None
+        tipo = TIPOS.get(os.path.splitext(nome)[1], "application/octet-stream")
+        return Response(dados, media_type=tipo,
+                        headers={"Content-Disposition": f'attachment; filename="{nome}"'})
+
+    return app
+
+
+def servir(host: str = "127.0.0.1", porta: int = 8000) -> None:
+    import uvicorn
+
+    uvicorn.run(criar_app(), host=host, port=porta)
+
+
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+
+    from dotenv import find_dotenv, load_dotenv
+
+    load_dotenv(find_dotenv(usecwd=True))
+    p = argparse.ArgumentParser(prog="saneamento-api", description="API HTTP para o front")
+    p.add_argument("--host", default=os.environ.get("SANEAMENTO_API_HOST", "127.0.0.1"))
+    p.add_argument("--porta", type=int, default=int(os.environ.get("SANEAMENTO_API_PORTA", "8000")))
+    a = p.parse_args(argv)
+    servir(a.host, a.porta)
+
+
+if __name__ == "__main__":
+    main()

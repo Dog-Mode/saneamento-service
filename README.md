@@ -14,17 +14,19 @@ colapsados e 59.874 pares enviados para revisão humana, em cerca de 2 minutos.
 ## Como funciona
 
 ```
-pedido em texto ──► agente (Claude ou OpenAI) ──► servidor MCP ──► saneamento ──► arquivos de saída
-                         │                                                   │
-                         └──── auditoria: cada passo com horário ────────────┴──► local ou S3
+front (botão Sanitizar) ──► API HTTP ──► agente (Claude ou OpenAI) ──► servidor MCP ──► saneamento
+   linha de comando ─────────────────────┘     │                                       │
+                                               └── auditoria: cada passo com horário ──┴──► local ou S3
 ```
 
-1. **Agente** ([src/agent/](src/agent/)): recebe um pedido como "saneie a base que está na pasta
+1. **API HTTP** ([src/api.py](src/api.py)): o front envia as planilhas e aperta "Sanitizar". A
+   API dispara o agente em segundo plano e devolve um id para acompanhar e baixar o resultado.
+2. **Agente** ([src/agent/](src/agent/)): recebe um pedido como "saneie a base que está na pasta
    data". O modelo escolhe os arquivos e chama as ferramentas do servidor MCP. Não lê nem altera
    registros.
-2. **Servidor MCP** ([src/server.py](src/server.py)) expõe quatro ferramentas:
+3. **Servidor MCP** ([src/server.py](src/server.py)) expõe quatro ferramentas:
    `sanear_arquivo`, `verificar_saneamento`, `listar_arquivos` e `listar_tabelas_athena`.
-3. **Saneamento** ([src/pipeline/](src/pipeline/)): roda sem LLM, com as regras da PDM.
+4. **Saneamento** ([src/pipeline/](src/pipeline/)): roda sem LLM, com as regras da PDM.
    - normaliza o texto: abreviações, polegadas, PSI→BAR e erros de digitação;
    - identifica a classe da PDM e extrai os atributos;
    - gera pares candidatos;
@@ -89,6 +91,12 @@ SANEAMENTO_SAIDA=runs/saida
 | `SANEAMENTO_BANCO_ATHENA` | banco do Athena onde publicar o resultado (opcional) |
 | `AWS_*`, `AWS_ENDPOINT_URL` | credenciais e região pela cadeia padrão da AWS; endpoint para MinIO ou LocalStack |
 | `ATHENA_WORKGROUP`, `ATHENA_OUTPUT`, `ATHENA_TIMEOUT` | workgroup (padrão `primary`), local dos resultados e espera máxima das consultas (padrão 600 s) |
+| `SANEAMENTO_CORS` | origens do front liberadas na API, separadas por vírgula (padrão `*`; ex.: `http://localhost:5173`) |
+| `SANEAMENTO_UPLOADS` | onde a API guarda as planilhas enviadas (padrão `runs/uploads`); precisa estar em `SANEAMENTO_PREFIXOS` |
+| `SANEAMENTO_MAX_EXECUCOES` | saneamentos simultâneos na API; os outros esperam na fila (padrão 1) |
+| `SANEAMENTO_API_HOST`, `SANEAMENTO_API_PORTA` | endereço da API (padrão `127.0.0.1:8000`) |
+
+Pela API, se `SANEAMENTO_SAIDA` não estiver definida, a saída vai para `runs/saida`.
 
 ## Uso
 
@@ -108,6 +116,75 @@ uv run saneamento verificar-sessao runs/auditoria/<sessao>
 # listar arquivos ou tabelas e iniciar o servidor MCP (stdio)
 uv run saneamento listar s3://materiais/entrada
 uv run saneamento mcp
+
+# API HTTP para o front (http://127.0.0.1:8000, documentação em /docs)
+uv run saneamento api
+```
+
+## Integração com o front
+
+O front fala com a API HTTP. Suba a API a partir da raiz do projeto, porque os caminhos
+relativos (`data`, `runs`) valem a partir dali:
+
+```bash
+uv run saneamento api --host 0.0.0.0 --porta 8000
+```
+
+A documentação interativa, com todos os campos, fica em `http://<host>:8000/docs`.
+
+O saneamento da base completa leva alguns minutos. Por isso, o botão não espera o fim: a API
+responde na hora com um `id`, e o front consulta a situação até terminar.
+
+| Rota | Uso |
+|---|---|
+| `POST /api/arquivos` | envia uma planilha (`multipart`, campo `arquivo`); devolve o `caminho` no servidor |
+| `POST /api/saneamentos` | **botão Sanitizar**: inicia o saneamento e devolve o `id` (resposta 202) |
+| `GET /api/saneamentos/{id}` | situação (`na_fila`, `executando`, `concluido`, `interrompido`, `erro`), resposta do agente, antes e depois, links dos arquivos |
+| `GET /api/saneamentos/{id}/eventos` | passos do agente até agora, com horário, para mostrar o progresso |
+| `GET /api/saneamentos/{id}/arquivos/{nome}` | baixa `base_sanitizada.xlsx`, `log_decisoes.jsonl.gz`, `antes_depois.jsonl.gz` ou `manifest.json` |
+| `GET /api/saneamentos` | saneamentos iniciados desde que a API subiu |
+| `GET /api/saude` | situação da API e se há chave de API para o provedor padrão |
+
+Corpo de `POST /api/saneamentos`. Informe `entrada` (e `pdm`, se não houver `SANEAMENTO_PDM`)
+ou um `pedido` em texto:
+
+```json
+{"entrada": "runs/uploads/abc/base.xlsx", "pdm": "runs/uploads/def/pdm.xlsx", "provedor": "claude"}
+```
+
+- `entrada` e `pdm` aceitam os mesmos endereços da tabela abaixo.
+- `"modo": "direto"` saneia sem LLM, útil quando não há chave de API.
+- O `id` é o mesmo da sessão do agente. Depois de reiniciar a API, `GET /api/saneamentos/{id}`
+  ainda funciona, porque lê a auditoria gravada.
+
+Exemplo do botão em JavaScript:
+
+```js
+const API = "http://localhost:8000";
+
+async function enviar(arquivo) {
+  const form = new FormData();
+  form.append("arquivo", arquivo);
+  const r = await fetch(`${API}/api/arquivos`, { method: "POST", body: form });
+  return (await r.json()).caminho;
+}
+
+async function sanitizar(arquivoBase, arquivoPdm, aoMudar) {
+  const entrada = await enviar(arquivoBase);
+  const pdm = await enviar(arquivoPdm);
+  let r = await fetch(`${API}/api/saneamentos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entrada, pdm }),
+  });
+  let s = await r.json();
+  while (["na_fila", "executando"].includes(s.status)) {
+    await new Promise((ok) => setTimeout(ok, 3000));
+    s = await (await fetch(`${API}/api/saneamentos/${s.id}`)).json();
+    aoMudar?.(s);
+  }
+  return s; // s.resposta, s.saneamentos[0].antes/depois, s.arquivos[i].url (somar a API)
+}
 ```
 
 ### Endereços aceitos
@@ -165,6 +242,7 @@ A auditoria do agente fica em `<auditoria>/<sessão>/`:
 
 ```
 src/client.py           linha de comando (saneamento ...)
+src/api.py              API HTTP para o front
 src/server.py           servidor MCP
 src/agent/              agente: guardrails e auditoria (agente.py), Claude e OpenAI (modelos.py), prompt
 src/pipeline/           saneamento
@@ -183,7 +261,7 @@ tests/                  testes (S3, Athena e Glue simulados com moto)
 ## Testes
 
 ```bash
-uv run pytest              # 182 testes, com base e PDM sintéticas
+uv run pytest              # 187 testes, com base e PDM sintéticas (inclui a API)
 uv run pytest -m dados     # base real de data/ (cerca de 2 minutos)
 uv run pytest -m claude    # agente com o Claude real (usa CLAUDE_API_KEY; tem custo)
 uv run pytest -m openai    # agente com a OpenAI real (usa OPENAI_API_KEY; tem custo)

@@ -19,6 +19,28 @@ treino. As versões das bibliotecas são as mesmas que já estavam travadas no `
   códigos absorvidos, nenhuma união bloqueada e 26 materiais sem classe confirmada. O
   `verificar` deu resultado válido.
 
+### API HTTP com o agente real (botão "Sanitizar")
+
+Simulação do front contra `uv run saneamento api`, com `SANEAMENTO_PROVEDOR=claude`,
+`SANEAMENTO_PREFIXOS=data,runs` e a `CLAUDE_API_KEY` do `.env`:
+
+1. `GET /api/saude`: chave configurada; `/docs` respondeu.
+2. `POST /api/arquivos` com `01_base_materiais.xlsx` e `03_padrao_cadastro_PDM.xlsx`: os dois
+   foram gravados em `runs/uploads/`.
+3. `POST /api/saneamentos` com a entrada e a PDM enviadas: resposta 202 na hora, com o id
+   `20261108T042132Z-a1f332`. O CORS foi liberado para a origem do front.
+4. `GET /api/saneamentos/{id}/eventos` mostrou cada passo do agente: `sanear_arquivo`, a
+   verificação automática e um `verificar_saneamento` pedido pelo modelo. A sessão terminou em
+   2 min 23 s como `concluido`, com a resposta no formato do prompt.
+5. `GET /api/saneamentos/{id}/arquivos/base_sanitizada.xlsx`: 6,6 MB.
+   - 21.129 linhas na `BASE_SANITIZADA`, com o código sugerido sem repetição;
+   - 23.554 códigos no `MAPA_CODIGOS` (todos os originais);
+   - 59.874 pares na `REVISAO`.
+   `verificar-sessao` da auditoria deu válido, com 9 eventos.
+
+`uv run pytest`: 187 testes passaram, incluindo 5 da API: os dois modos do botão, as validações, o
+CORS e a leitura de uma sessão depois de reiniciar a API.
+
 ## Testes automatizados (versão 0.7)
 
 `uv run pytest`: 35 testes passaram, com base e PDM sintéticas (6 materiais).

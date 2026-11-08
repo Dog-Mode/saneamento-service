@@ -1,4 +1,4 @@
-"""Linha de comando: `uv run saneamento agente|sanear|verificar|verificar-sessao|listar|mcp`.
+"""Linha de comando: `uv run saneamento agente|sanear|verificar|verificar-sessao|listar|mcp|api`.
 
 Le o `.env` da pasta atual (ou de uma pasta acima): OPENAI_API_KEY, CLAUDE_API_KEY e SANEAMENTO_*.
 Variaveis ja definidas no ambiente tem prioridade sobre o `.env`.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from dotenv import find_dotenv, load_dotenv
@@ -53,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
     ls = sub.add_parser("listar", help="lista arquivos (pasta ou s3://) ou tabelas (athena://banco)")
     ls.add_argument("prefixo")
     sub.add_parser("mcp", help="inicia o servidor MCP (stdio)")
+    web = sub.add_parser("api", help="inicia a API HTTP para o front (POST /api/saneamentos)")
+    web.add_argument("--host", default=os.environ.get("SANEAMENTO_API_HOST", "127.0.0.1"))
+    web.add_argument("--porta", type=int,
+                     default=int(os.environ.get("SANEAMENTO_API_PORTA", "8000")))
     a = p.parse_args(argv)
 
     if a.cmd == "agente":
@@ -72,6 +77,11 @@ def main(argv: list[str] | None = None) -> int:
         from src.server import main as serve
 
         serve()
+        return 0
+    if a.cmd == "api":
+        from src.api import servir
+
+        servir(a.host, a.porta)
         return 0
     try:
         if a.cmd == "sanear":

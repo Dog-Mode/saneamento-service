@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -119,7 +120,7 @@ def _conteudo(res) -> Any:
     return "\n".join(getattr(c, "text", "") for c in res.content)
 
 
-def _antes_depois(r: dict) -> dict:
+def antes_depois(r: dict) -> dict:
     saida = r.get("saida")
     return {"antes": {"entrada": r.get("entrada"), "materiais": r.get("materiais_originais")},
             "depois": {"saida": saida, "materiais": r.get("materiais_sanitizados"),
@@ -178,7 +179,7 @@ class Agente:
             return json.dumps({"erro": erro}, ensure_ascii=False), True
         self.audit.estado["erros_seguidos"] = 0
         if nome == "sanear_arquivo" and isinstance(resultado, dict):
-            mudanca = _antes_depois(resultado)
+            mudanca = antes_depois(resultado)
             self.audit.estado["saneamentos"] += 1
             self.audit.registrar("ferramenta", **evento, resultado=resultado, **mudanca)
             resultado["verificacao"] = await self._verificar(resultado.get("saida", ""))
@@ -232,20 +233,34 @@ def _descrever(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"
 
 
+def nova_sessao(inicio: datetime | None = None) -> str:
+    """Id de sessao: horario UTC + sufixo aleatorio (ex.: 20261108T041412Z-630768)."""
+    return f"{inicio or datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
+
+
+SESSAO_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{6}")
+
+
+def auditoria_padrao() -> str:
+    return os.environ.get("SANEAMENTO_AUDITORIA", "runs/auditoria")
+
+
 async def executar(pedido: str, *, provedor: str | None = None, modelo: str | None = None,
                    auditoria: str | None = None, max_passos: int = MAX_PASSOS,
-                   cliente=None) -> dict:
+                   cliente=None, sessao: str | None = None) -> dict:
     """Roda uma sessao do agente para `pedido` e devolve status, resposta e auditoria.
 
     provedor: `openai` ou `claude` (padrao: SANEAMENTO_PROVEDOR ou openai).
     cliente: cliente da API ja criado (testes); sem ele, o provedor cria um com a chave do ambiente.
+    sessao: id da sessao (de `nova_sessao`), quando quem chama precisa dele antes (API HTTP).
     """
     provedor = provedor or os.environ.get("SANEAMENTO_PROVEDOR", "openai")
     modelo = modelos.nome_modelo(provedor, modelo)
     inicio = datetime.now(UTC)
-    sessao = f"{inicio:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
-    audit = Auditoria(auditoria or os.environ.get("SANEAMENTO_AUDITORIA", "runs/auditoria"),
-                      sessao)
+    if sessao is not None and not SESSAO_RE.fullmatch(sessao):
+        raise ValueError(f"Id de sessao invalido: {sessao!r}")
+    sessao = sessao or nova_sessao(inicio)
+    audit = Auditoria(auditoria or auditoria_padrao(), sessao)
     sistema = f"{PROMPT}\n\n{contexto(sessao, inicio)}"
     audit.registrar("inicio", pedido=pedido, provedor=provedor, modelo=modelo,
                     prompt_sistema=sistema)
