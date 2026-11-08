@@ -42,18 +42,23 @@ from src.job_store import (
     Execucao,
     RegistroExecucoes,
 )
-from src.pipeline import pipeline
+from src.pipeline import pipeline, publication
 
 logger = logging.getLogger(__name__)
 
 EXTENSOES = (".xlsx", ".csv")
 MAX_UPLOAD = 50 * 1024 * 1024  # bytes por arquivo
 TIPOS = {".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-         ".gz": "application/gzip", ".json": "application/json"}
+         ".csv": "text/csv; charset=utf-8", ".gz": "application/gzip", ".json": "application/json"}
 CHAVES = {"claude": ("CLAUDE_API_KEY", "ANTHROPIC_API_KEY"), "openai": ("OPENAI_API_KEY",)}
 # campos dos eventos da auditoria que vao para o front (o prompt e os resultados inteiros nao)
 CAMPOS_EVENTO = ("seq", "ts", "tipo", "ferramenta", "argumentos", "justificativa", "texto",
                  "motivo", "erro", "duracao_s", "antes", "depois", "status", "resposta_final")
+
+
+class Aprovacao(BaseModel):
+    observacao: str = Field("", max_length=2000)
+    etag: str | None = Field(None, max_length=128)
 
 
 class PedidoSaneamento(BaseModel):
@@ -270,9 +275,46 @@ def criar_app(executar=agente.executar, cliente=None) -> FastAPI:
                 "saida": os.environ["SANEAMENTO_SAIDA"],
                 "prefixos_permitidos": storage.allowed_prefixes()}
 
+    @app.get("/api/fontes")
+    def fontes() -> dict:
+        try:
+            return publication.sources()
+        except Exception as error:  # noqa: BLE001 - do not expose storage/provider details
+            logger.error("Source listing unavailable: %s", type(error).__name__)
+            raise HTTPException(503, "Fontes indisponiveis") from None
+
+    @app.get("/api/vigente")
+    def vigente() -> dict:
+        pointer, etag = publication.current()
+        return {"vigente": pointer, "etag": etag}
+
+    @app.post("/api/saneamentos/{id}/aprovar")
+    def aprovar(id: str, body: Aprovacao, request: Request) -> dict:
+        ex = buscar(id)
+        if ex.status != "concluido" or not ex.saida:
+            raise HTTPException(422, "Execucao sem resultado verificado")
+        try:
+            return publication.promote(ex.saida, request.headers["x-user-id"], ex.vigente_etag,
+                                       body.observacao)
+        except FileExistsError:
+            raise HTTPException(409, "A base vigente mudou; recarregue e execute novamente") from None
+        except ValueError:
+            raise HTTPException(422, "A execucao nao pode ser promovida com seguranca") from None
+
+    @app.post("/api/consolidacoes")
+    def consolidar(body: Aprovacao, request: Request) -> dict:
+        try:
+            return publication.consolidate(request.headers["x-user-id"], body.etag)
+        except FileExistsError:
+            raise HTTPException(409, "A base vigente mudou; recarregue") from None
+        except ValueError:
+            raise HTTPException(422, "Consolidacao rejeitada; confira os cadastros publicados") from None
+
     @app.post("/api/arquivos", status_code=201)
     async def enviar_arquivo(arquivo: Annotated[UploadFile, File()]) -> dict:
         """Guarda uma planilha (.xlsx ou .csv) em SANEAMENTO_UPLOADS e devolve o caminho."""
+        if os.environ.get("SANEAMENTO_ENVIO_ARQUIVOS", "0") != "1":
+            raise HTTPException(404, "Envio de arquivos desativado; selecione uma fonte existente")
         nome = _nome_seguro(arquivo.filename or "")
         if not nome.lower().endswith(EXTENSOES):
             raise HTTPException(400, "envie uma planilha .xlsx ou .csv")
@@ -294,7 +336,14 @@ def criar_app(executar=agente.executar, cliente=None) -> FastAPI:
     @app.post("/api/saneamentos", status_code=202)
     async def iniciar(p: PedidoSaneamento) -> dict:
         """Inicia um saneamento em segundo plano. E o que o botao "Sanitizar" chama."""
-        ex = Execucao(id=agente.nova_sessao(), modo=p.modo, pedido=p.texto())
+        if p.entrada:
+            for uri in (p.entrada, p.pdm or os.environ.get("SANEAMENTO_PDM", "")):
+                try:
+                    storage.check_allowed(uri, storage.allowed_prefixes())
+                except PermissionError:
+                    raise HTTPException(400, "Fonte fora dos prefixos permitidos") from None
+        etag = publication.current()[1] if os.environ.get("SANEAMENTO_VIGENTE") else None
+        ex = Execucao(id=agente.nova_sessao(), modo=p.modo, pedido=p.texto(), vigente_etag=etag)
         if p.modo == "agente":
             ex.auditoria = storage.join(agente.auditoria_padrao(), ex.id)
         try:

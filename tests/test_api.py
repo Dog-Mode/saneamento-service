@@ -21,6 +21,7 @@ CABECALHOS = {"X-Internal-Token": "teste", "X-User-Id": "analista",
 @pytest.fixture
 def ambiente(files, monkeypatch):
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "teste")
+    monkeypatch.setenv("SANEAMENTO_ENVIO_ARQUIVOS", "1")
     monkeypatch.setenv("SANEAMENTO_PREFIXOS", str(files))
     monkeypatch.setenv("SANEAMENTO_SAIDA", str(files / "saida"))
     monkeypatch.setenv("SANEAMENTO_UPLOADS", str(files / "uploads"))
@@ -108,7 +109,7 @@ def test_botao_sanitizar_com_agente(ambiente):
     # outro processo do servidor (ou depois de reiniciar): le a sessao gravada na auditoria
     with TestClient(api.criar_app(), headers=CABECALHOS) as c:
         depois = c.get(f"/api/saneamentos/{id_}").json()
-        assert depois["status"] == "concluido" and len(depois["arquivos"]) == 4
+        assert depois["status"] == "concluido" and len(depois["arquivos"]) == len(api.pipeline.OUTPUTS)
         check_result(sheets(c.get(f"/api/saneamentos/{id_}/arquivos/base_sanitizada.xlsx")
                             .content))
 
@@ -128,11 +129,7 @@ def test_validacoes(ambiente, monkeypatch, tmp_path_factory):
         # saneamento fora dos prefixos liberados termina com erro, sem gravar nada
         r = c.post("/api/saneamentos", json={"entrada": "/etc/base.xlsx",
                                              "pdm": str(ambiente / "pdm.xlsx"), "modo": "direto"})
-        out = esperar(c, r.json()["id"])
-        assert out["status"] == "erro" and out["erro"] == api.ERRO_EXECUCAO
-        assert out["arquivos"] == []
-        assert c.get(f"/api/saneamentos/{out['id']}/arquivos/manifest.json").status_code == 404
-        assert c.get(f"/api/saneamentos/{out['id']}/arquivos/segredo.txt").status_code == 404
+        assert r.status_code == 400
     outra = tmp_path_factory.mktemp("outra")
     monkeypatch.setenv("SANEAMENTO_UPLOADS", str(outra))
     with TestClient(api.criar_app(), headers=CABECALHOS) as c:

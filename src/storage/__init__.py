@@ -68,3 +68,15 @@ def allowed_prefixes() -> list[str]:
     """Prefixos de SANEAMENTO_PREFIXOS (separados por virgula). Padrao: pasta atual."""
     raw = os.environ.get("SANEAMENTO_PREFIXOS", "")
     return [p.strip() for p in raw.split(",") if p.strip()] or [str(Path.cwd())]
+
+
+def read_version(uri: str) -> tuple[bytes | None, str | None]:
+    return _backend(uri).read_version(uri)
+
+
+def replace(uri: str, data: bytes, etag: str | None) -> None:
+    _backend(uri).replace(uri, data, etag)
+
+
+def latest(prefix: str) -> list[str]:
+    return _backend(prefix).latest(prefix)

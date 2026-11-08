@@ -51,3 +51,29 @@ def create(path: str, data: bytes) -> None:
             os.link(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def read_version(path: str) -> tuple[bytes | None, str | None]:
+    import hashlib
+
+    try:
+        data = read(path)
+    except FileNotFoundError:
+        return None, None
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def replace(path: str, data: bytes, etag: str | None) -> None:
+    import fcntl
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.with_suffix(target.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if read_version(path)[1] != etag:
+            raise FileExistsError("A base vigente mudou; recarregue antes de aprovar")
+        write(path, data)
+
+
+def latest(prefix: str) -> list[str]:
+    return sorted(list_files(prefix), key=lambda path: (Path(path).stat().st_mtime_ns, path), reverse=True)

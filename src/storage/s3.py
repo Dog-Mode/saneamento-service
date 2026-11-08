@@ -70,3 +70,37 @@ def create(uri: str, data: bytes) -> None:
         if erro.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in (409, 412):
             raise FileExistsError from None
         raise
+
+
+def read_version(uri: str) -> tuple[bytes | None, str | None]:
+    from botocore.exceptions import ClientError
+
+    bucket, key = _split(uri)
+    try:
+        response = _client().get_object(Bucket=bucket, Key=key)
+        return response["Body"].read(), response["ETag"]
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return None, None
+        raise
+
+
+def replace(uri: str, data: bytes, etag: str | None) -> None:
+    from botocore.exceptions import ClientError
+
+    bucket, key = _split(uri)
+    condition = {"IfMatch": etag} if etag is not None else {"IfNoneMatch": "*"}
+    try:
+        _client().put_object(Bucket=bucket, Key=key, Body=data, **condition)
+    except ClientError as error:
+        if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in (409, 412):
+            raise FileExistsError("A base vigente mudou; recarregue antes de aprovar") from None
+        raise
+
+
+def latest(prefix: str) -> list[str]:
+    bucket, key = _split(prefix)
+    pages = _client().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key.rstrip("/") + "/")
+    objects = [item for page in pages for item in page.get("Contents", [])]
+    return [f"{PREFIX}{bucket}/{item['Key']}" for item in sorted(objects,
+        key=lambda item: (item["LastModified"], item["Key"]), reverse=True)]

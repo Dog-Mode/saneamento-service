@@ -33,6 +33,7 @@ class Execucao:
     saneamentos: list[dict] = field(default_factory=list)  # antes, depois e verificacao
     auditoria: str | None = None
     erro: str | None = None
+    vigente_etag: str | None = None
 
     @property
     def saida(self) -> str | None:
