@@ -228,3 +228,17 @@ def test_exchange_csv_keeps_layout_identity_and_survivor_metadata(files):
     pipeline.sanitize(storage.join(output, "base_materiais.csv"), str(files / "pdm.xlsx"),
                       str(files / "again"))
     assert pipeline.verify(str(files / "again"))["valido"]
+
+
+def test_exchange_csv_never_converts_stock_unit_without_registered_factor(files):
+    path = files / "base.xlsx"
+    original = pd.read_excel(path, dtype=str)
+    original.loc[original["CODIGO_MATERIAL"] == "100", "UNIDADE_MEDIDA"] = "CX"
+    original.loc[original["CODIGO_MATERIAL"] == "100", "ESTOQUE_ATUAL"] = "12"
+    original.to_excel(path, index=False)
+    output = str(files / "preserved-unit")
+    pipeline.sanitize(str(path), str(files / "pdm.xlsx"), output)
+    result = pipeline.read_base(storage.read(storage.join(output, "base_materiais.csv")),
+                                "base_materiais.csv").set_index("CODIGO_MATERIAL")
+    assert result.loc["100", "UNIDADE_MEDIDA"] == "CX"
+    assert result.loc["100", "ESTOQUE_ATUAL"] == "12"
