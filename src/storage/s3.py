@@ -57,3 +57,16 @@ def list_files(prefix: str) -> list[str]:
     bucket, key = _split(prefix)
     pages = _client().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key)
     return sorted(f"{PREFIX}{bucket}/{o['Key']}" for p in pages for o in p.get("Contents", []))
+
+
+def create(uri: str, data: bytes) -> None:
+    """Reserva a chave sem sobrescrever uma execucao existente."""
+    from botocore.exceptions import ClientError
+
+    bucket, key = _split(uri)
+    try:
+        _client().put_object(Bucket=bucket, Key=key, Body=data, IfNoneMatch="*")
+    except ClientError as erro:
+        if erro.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in (409, 412):
+            raise FileExistsError from None
+        raise

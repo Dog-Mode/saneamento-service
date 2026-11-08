@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -35,3 +36,18 @@ def list_files(prefix: str) -> list[str]:
     if not root.is_dir():
         return []
     return sorted(str(p) for p in root.rglob("*") if p.is_file())
+
+
+def create(path: str, data: bytes) -> None:
+    """Publica um arquivo completo sem substituir uma reserva existente."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)

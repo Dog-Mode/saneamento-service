@@ -129,7 +129,7 @@ def test_validacoes(ambiente, monkeypatch, tmp_path_factory):
         r = c.post("/api/saneamentos", json={"entrada": "/etc/base.xlsx",
                                              "pdm": str(ambiente / "pdm.xlsx"), "modo": "direto"})
         out = esperar(c, r.json()["id"])
-        assert out["status"] == "erro" and "fora dos prefixos" in out["erro"]
+        assert out["status"] == "erro" and out["erro"] == api.ERRO_EXECUCAO
         assert out["arquivos"] == []
         assert c.get(f"/api/saneamentos/{out['id']}/arquivos/manifest.json").status_code == 404
         assert c.get(f"/api/saneamentos/{out['id']}/arquivos/segredo.txt").status_code == 404
@@ -149,3 +149,91 @@ def test_cors_para_o_front(ambiente, monkeypatch):
         r = c.options("/api/saneamentos", headers={
             "Origin": "http://intruso.com", "Access-Control-Request-Method": "POST"})
         assert "access-control-allow-origin" not in r.headers
+
+
+def test_modo_direto_recupera_listagem_e_download_apos_restart(ambiente):
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
+        response = c.post("/api/saneamentos", json={"entrada": str(ambiente / "base.xlsx"),
+                                                  "pdm": str(ambiente / "pdm.xlsx"),
+                                                  "modo": "direto"})
+        assert response.status_code == 202
+        id_ = response.json()["id"]
+        assert esperar(c, id_)["status"] == "concluido"
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
+        out = c.get(f"/api/saneamentos/{id_}").json()
+        assert out["status"] == "concluido" and out["modo"] == "direto"
+        assert c.get("/api/saneamentos").json()[0]["id"] == id_
+        assert c.get(out["arquivos"][1]["url"]).status_code == 200
+
+
+def test_nao_aceita_job_sem_persistencia(ambiente, monkeypatch):
+    from src.job_store import EstadoIndisponivel, RegistroExecucoes
+    chamados = []
+    async def executar(*args, **kwargs):
+        chamados.append(True)
+    def falhar(*args, **kwargs):
+        raise EstadoIndisponivel
+    monkeypatch.setattr(RegistroExecucoes, "salvar", falhar)
+    with TestClient(api.criar_app(executar=executar), headers=CABECALHOS) as c:
+        response = c.post("/api/saneamentos", json={"pedido": "testar"})
+        assert response.status_code == 503
+        assert chamados == []
+
+
+def test_erro_do_worker_nao_expoe_detalhes(ambiente):
+    async def falhar(*args, **kwargs):
+        raise RuntimeError("provider-secret-do-not-expose")
+    with TestClient(api.criar_app(executar=falhar), headers=CABECALHOS) as c:
+        response = c.post("/api/saneamentos", json={"pedido": "testar"})
+        out = esperar(c, response.json()["id"])
+        assert out["status"] == "erro" and out["erro"] == api.ERRO_EXECUCAO
+        assert "provider-secret" not in str(out)
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
+        out = c.get(f"/api/saneamentos/{out['id']}").json()
+        assert out["status"] == "erro" and "provider-secret" not in str(out)
+
+
+def test_falha_terminal_nao_anuncia_conclusao(ambiente, monkeypatch):
+    from src.job_store import EstadoIndisponivel, RegistroExecucoes
+    original = RegistroExecucoes.salvar
+    async def executar(*args, **kwargs):
+        return {"status": "concluido", "resposta": "ok", "saneamentos": [], "auditoria": None}
+    def salvar(self, dados, **kwargs):
+        if dados["status"] == "concluido":
+            raise EstadoIndisponivel
+        return original(self, dados, **kwargs)
+    monkeypatch.setattr(RegistroExecucoes, "salvar", salvar)
+    with TestClient(api.criar_app(executar=executar), headers=CABECALHOS) as c:
+        response = c.post("/api/saneamentos", json={"pedido": "testar"})
+        id_ = response.json()["id"]
+        time.sleep(0.1)
+        out = c.get(f"/api/saneamentos/{id_}").json()
+        assert out["status"] != "concluido"
+
+
+def test_job_em_execucao_mantem_heartbeat_e_recupera_cancelamento(ambiente, monkeypatch):
+    import asyncio
+    import threading
+
+    from src.job_store import RegistroExecucoes
+    original = RegistroExecucoes.salvar
+    salvos = []
+    renovado = threading.Event()
+    monkeypatch.setattr(api, "INTERVALO_HEARTBEAT", 0.02)
+    def salvar(self, dados, **kwargs):
+        result = original(self, dados, **kwargs)
+        salvos.append(dados["status"])
+        if salvos.count("executando") >= 2:
+            renovado.set()
+        return result
+    async def executar(*args, **kwargs):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(RegistroExecucoes, "salvar", salvar)
+    with TestClient(api.criar_app(executar=executar), headers=CABECALHOS) as c:
+        response = c.post("/api/saneamentos", json={"pedido": "testar"})
+        id_ = response.json()["id"]
+        assert renovado.wait(5)
+        assert c.get(f"/api/saneamentos/{id_}").json()["status"] == "executando"
+    with TestClient(api.criar_app(), headers=CABECALHOS) as c:
+        out = c.get(f"/api/saneamentos/{id_}").json()
+        assert out["status"] == "interrompido"

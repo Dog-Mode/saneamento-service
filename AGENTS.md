@@ -38,6 +38,11 @@ allowlists and frontend parsers. The proposed new endpoints below are not implem
   real S3 reading/output verification passed; current-base approval and registration consolidation remain unimplemented.
 - Compose currently persists local Saneamento output in `saneamento-data`. Source workbooks are
   gitignored under `data/`; the three original challenge workbooks are present and uploaded to private S3 keys.
+- HTTP jobs persist under `SANEAMENTO_AUDITORIA/_http/<session>.json`, locally or in S3.
+  Initial reservation precedes202; 30s heartbeats keep active leases fresh. Completed direct/agent
+  jobs survive restarts; a lease older than120s is reported interrupted without automatic replay.
+  Graceful shutdown records interruption. Failed terminal writes never announce completion.
+  Legacy agent session audits remain readable. Histories use the existing shared User workspace.
 - IAM examples are a target per-service boundary. Containers in the same ECS task share one task role;
   that arrangement cannot claim per-container IAM isolation.
 

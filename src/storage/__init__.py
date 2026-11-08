@@ -38,6 +38,10 @@ def write(uri: str, data: bytes) -> None:
     _backend(uri).write(uri, data)
 
 
+def create(uri: str, data: bytes) -> None:
+    _backend(uri).create(uri, data)
+
+
 def list_files(prefix: str) -> list[str]:
     return _backend(prefix).list_files(prefix)
 
