@@ -132,106 +132,386 @@ A auditoria do agente fica em `<auditoria>/<sessao>/eventos.jsonl` e `sessao.jso
 - A API HTTP não tem autenticação. Ela só deve ser alcançável pelo servidor do front, ou por trás do
   gateway ou do `auth-service`.
 - A OpenAI real nunca rodou: a conta estava sem créditos.
+- Hoje o front envia a base e a PDM (`POST /api/arquivos`, gravadas em `runs/uploads/`). Isso é
+  provisório: o destino é ler do S3, sem envio, conforme a seção abaixo.
 
-## Próximos passos: ler a base e a PDM direto do S3 ou do Athena (sem enviar arquivo pelo front)
+## Próximos passos: armazenamento no S3
 
-**O backend já suporta isso de ponta a ponta.**
-- `POST /api/saneamentos` aceita em `entrada` e `pdm` qualquer endereço liberado, não só caminhos de
-  envio:
-  - `entrada`: `s3://bucket/chave.xlsx`, `s3://bucket/chave.csv` ou `athena://banco/tabela`;
-  - `pdm`: `s3://bucket/pdm.xlsx`, `athena://banco` ou `athena://banco/prefixo`.
-- O pipeline, o servidor MCP e o agente já leem esses endereços e gravam a saída e a auditoria em
-  `s3://`.
-- O que falta é configuração, uma rota de listagem na API e a escolha da origem no front.
+### A proposta
 
-### 1. Infraestrutura e configuração
+- Um bucket com três pastas:
+  - `arquivos_originais`: arquivos de origem;
+  - `arquivos_sanitizados`: PDM e base de materiais limpas;
+  - `agent_logs`: logs do agente.
+- O usuário não envia arquivos pelo front: eles já estão no S3. O back lê do S3 e, quando o usuário
+  aperta "Sanitizar", grava o resultado em `arquivos_sanitizados`.
+- Novos materiais passam pelo backend de cadastro, que evita preenchimento errado. Depois, são
+  concatenados à base de materiais de `arquivos_sanitizados`.
 
-- Base no S3: suba as planilhas (ex.: `s3://materiais/entrada/01_base_materiais.xlsx`).
-- Base no Athena: uma tabela com colunas `codigo_material`, `descricao_longa` e as demais da base,
-  todas `string`. A leitura é `SELECT *` e os nomes viram maiúsculas.
-- PDM no Athena: uma tabela por aba, em minúsculas, com prefixo opcional. Com
-  `athena://materiais/pdm`, são lidas:
-  - `pdm_classes`, `pdm_atributos`;
-  - `pdm_grupos_mercadoria`, `pdm_unidades`, `pdm_ncm_referencia`;
-  - `pdm_substantivos_sobressalentes`, `pdm_substantivos_conexoes`;
-  - `pdm_regras_gerais`.
+### Avaliação
 
-  As colunas são as mesmas da planilha. Todas as 8 tabelas são obrigatórias
-  (`pipeline.load_pdm` e `athena.read_tables`).
-- No `.env` do serviço:
+**Faz sentido e fica como está:**
+- um bucket só, com pastas (prefixos) por papel;
+- originais separados das saídas;
+- o front sem upload, com o back lendo do S3;
+- os logs do agente à parte;
+- o cadastro validado antes de entrar na base.
 
-  ```
-  SANEAMENTO_PREFIXOS=runs,s3://materiais/entrada,s3://materiais/saida,athena://materiais
-  SANEAMENTO_SAIDA=s3://materiais/saida
-  SANEAMENTO_AUDITORIA=s3://materiais/auditoria
-  ATHENA_OUTPUT=s3://materiais/athena-resultados/
-  AWS_DEFAULT_REGION=sa-east-1   # e AWS_PROFILE ou credenciais; em produção, prefira papel IAM
-  ```
+O código atual já grava cada saneamento numa pasta nova (`<SANEAMENTO_SAIDA>/<sessao>/`) e a
+auditoria em `<SANEAMENTO_AUDITORIA>/<sessao>/`, e nunca sobrescreve. Com as variáveis da seção
+"O que já funciona só com configuração", isso cai direto nas pastas propostas.
 
-- Permissões IAM mínimas:
-  - S3: `s3:GetObject` na entrada; `s3:PutObject` na saída, na auditoria e em `ATHENA_OUTPUT`;
-    `s3:ListBucket` nos buckets;
-  - Athena: `athena:StartQueryExecution`, `GetQueryExecution`, `GetQueryResults` e
-    `StopQueryExecution`;
-  - Glue: `glue:GetDatabase`, `GetTables` e `GetTable` (e `CreateTable`/`UpdateTable`, se for
-    publicar o resultado).
-- Teste antes pela CLI:
+**Pontos de maior atenção, e como ficam:**
 
-  ```bash
-  uv run saneamento listar s3://materiais/entrada
-  uv run saneamento listar athena://materiais
-  uv run saneamento sanear --entrada athena://materiais/base_materiais --pdm athena://materiais/pdm --saida s3://materiais/saida/teste1
-  uv run saneamento verificar --saida s3://materiais/saida/teste1
-  ```
+1. **Não pode existir "uma" base sanitizada sobrescrita a cada clique.**
+   - Problema: perde o histórico, quebra a auditoria (o manifesto e o log apontam para arquivos que
+     mudaram), e dois cliques ao mesmo tempo se atropelam.
+   - Correção: cada saneamento grava em `arquivos_sanitizados/execucoes/<sessao>/`, que é imutável.
+     A base em uso fica em `arquivos_sanitizados/vigente/`, que só muda por aprovação (item 3) e por
+     consolidação (item 5).
+2. **A PDM não é sanitizada.**
+   - A PDM é o padrão, a régua: o serviço lê, nunca limpa nem grava.
+   - Correção: ela fica em `arquivos_originais/pdm/<versao>/`. O manifesto de cada execução registra
+     qual PDM foi usada (URI + sha256). Em `arquivos_sanitizados` só entra a base de materiais.
+3. **"Sanitizado" ainda não é "aprovado".**
+   - As consolidações são propostas: a regra 10 decide os pares, mas a junção de códigos precisa de
+     aprovação humana antes de valer.
+   - Correção: uma etapa explícita "Aprovar e tornar vigente", com responsável e data. Só a base
+     vigente recebe novos cadastros e serve de entrada para o próximo saneamento.
+4. **Log de decisões não é log do agente.**
+   - `log_decisoes.jsonl.gz`, `antes_depois.jsonl.gz` e `manifest.json` são a prova da execução, e o
+     manifesto amarra os hashes deles à saída. Eles ficam junto da execução.
+   - `agent_logs/` recebe só a auditoria do agente (`eventos.jsonl` e `sessao.json`), que é o que
+     `SANEAMENTO_AUDITORIA` já grava.
+5. **Concatenar cada novo cadastro direto na planilha da base não funciona.**
+   - Problemas:
+     - reescrever um `.xlsx` de 6,6 MB a cada cadastro é lento;
+     - dois cadastros simultâneos perdem um deles, porque o S3 não tem trava de arquivo;
+     - o histórico some.
+   - Correção, em duas partes:
+     - append-only: cada cadastro aprovado vira um objeto pequeno e imutável em
+       `arquivos_sanitizados/novos_cadastros/AAAA/MM/DD/<codigo>.json`;
+     - uma **consolidação** periódica junta a vigente com os novos e gera a próxima vigente.
+   - A fonte da verdade dos novos cadastros continua sendo o backend de cadastro (cadastro-service).
+     O S3 recebe a cópia que alimenta o saneamento.
+6. **A base sanitizada e a base de materiais têm colunas diferentes.**
+   - `BASE_SANITIZADA` tem 16 colunas próprias: `CODIGO_SUGERIDO`, `CODIGOS_ORIGEM`,
+     `DESCRICAO_PADRAO_PDM`, `UNIDADE_PDM` etc.
+   - A base de materiais tem 15: `CODIGO_MATERIAL`, `DESCRICAO_CURTA`, `DESCRICAO_LONGA`, `CENTRO`,
+     `ESTOQUE_ATUAL`, `PRECO_MEDIO_UNITARIO` etc.
+   - Sem um formato comum, não há como concatenar os novos cadastros nem usar o resultado como
+     entrada do próximo saneamento.
+   - Correção: o pipeline passa a gravar também `base_materiais.csv` no **layout original de 15
+     colunas** (mapeamento em "Formato de `base_materiais.csv`"). Esse é o formato da vigente, dos
+     novos cadastros e da entrada dos próximos saneamentos. O `.xlsx` continua para leitura humana.
+7. **O ciclo precisa fechar.**
+   - O segundo saneamento em diante lê `vigente/base_materiais.csv` (já com os novos consolidados), e
+     não `arquivos_originais/`. Se lesse os originais, descartaria os novos cadastros e as aprovações.
+   - Sanear de novo a vigente também pega duplicatas entre um cadastro novo e um antigo que tenham
+     escapado da checagem do cadastro.
+8. **Códigos absorvidos não podem voltar.**
+   - Um código que virou ABSORVIDO no `MAPA_CODIGOS` não pode ser gerado de novo pelo cadastro.
+   - A vigente guarda o mapa acumulado (`vigente/mapa_codigos.csv`) para o cadastro-service e a
+     consolidação conferirem.
+9. **Concorrência.**
+   - Troca da vigente: gravação condicional (`If-Match` com o ETag lido; o boto3 instalado aceita
+     `IfMatch` e `IfNoneMatch`).
+   - Novos cadastros: `If-None-Match: *`, para nunca sobrescrever um objeto.
+   - Um saneamento por vez: `SANEAMENTO_MAX_EXECUCOES=1`, que já é o padrão.
+10. **Segurança do bucket.**
+    - Acesso público bloqueado, versionamento ligado, criptografia padrão.
+    - Permissões por pasta. Nenhum serviço apaga objetos, e só a carga manual grava em
+      `arquivos_originais/`.
 
-  Isso valida credenciais, região, workgroup e tipos de coluna, que o moto não cobre.
+### Layout do bucket
 
-### 2. API: listar o que pode ser escolhido
+```
+s3://<bucket>/        privado, versionado, criptografado (ex.: dogmode-materiais-<conta>, sa-east-1)
+├── arquivos_originais/                          entrada; somente leitura para os serviços
+│   ├── base_materiais/AAAA-MM-DD/01_base_materiais.xlsx    extração do ERP, nunca editada
+│   └── pdm/v1/03_padrao_cadastro_PDM.xlsx                   padrão de referência (não é saneado)
+├── arquivos_sanitizados/
+│   ├── execucoes/<sessao>/                      um saneamento (proposta), imutável
+│   │   ├── base_sanitizada.xlsx                 RESUMO, BASE_SANITIZADA, MAPA_CODIGOS, REVISAO
+│   │   ├── base_materiais.csv                   NOVO: layout original de 15 colunas
+│   │   ├── log_decisoes.jsonl.gz, antes_depois.jsonl.gz
+│   │   └── manifest.json                        hashes de entrada, PDM e arquivos
+│   ├── vigente/                                 a base aprovada, em uso
+│   │   ├── base_materiais.csv                   entrada do próximo saneamento e da checagem do cadastro
+│   │   ├── base_materiais.xlsx                  cópia para leitura humana
+│   │   ├── mapa_codigos.csv                     código antigo -> código vigente, acumulado
+│   │   └── vigente.json                         ponteiro: execução de origem, aprovação, hashes, versão
+│   └── novos_cadastros/AAAA/MM/DD/<codigo>.json  um objeto por cadastro aprovado (append-only)
+└── agent_logs/<sessao>/eventos.jsonl, sessao.json        auditoria do agente
+```
 
-Hoje a API não tem rota de listagem para o front: só o agente lista, via MCP. Acrescente em
-`src/api.py`:
+- Nomes em ASCII, sem espaços nem acentos. Datas em UTC (`AAAA-MM-DD`). `<sessao>` é o id da sessão
+  do agente (ex.: `20261108T042132Z-a1f332`), que também é o `id` da API.
+- O S3 não tem pastas de verdade: os prefixos passam a existir quando o primeiro objeto é gravado.
+  Para elas aparecerem no console desde o início, crie objetos vazios terminados em `/`.
+- Versões antigas da vigente ficam pelo versionamento do bucket e por
+  `vigente/historico/<versao>/vigente.json`.
 
-- `GET /api/fontes`, que devolve `SANEAMENTO_PREFIXOS` para o front montar a escolha;
-- `GET /api/fontes/listar?endereco=...`, que devolve:
-  - `storage.list_files(endereco)` para pasta local ou `s3://`;
-  - `athena.list_tables(banco)` para `athena://banco`.
+`vigente.json`:
 
-  Antes de listar, a rota sempre chama `storage.check_allowed(endereco, storage.allowed_prefixes())`,
-  a mesma regra do servidor MCP. Fora dos prefixos: 400.
-- Testes em `tests/test_api.py` com `mock_aws`, no padrão de `tests/test_storage.py` e
-  `tests/test_athena.py`.
-- Opcional: `POST /api/saneamentos` com só um `pedido` em texto (ex.: "Saneie a tabela
-  athena://materiais/base_materiais com a PDM athena://materiais/pdm") já funciona no modo `agente`. O
-  modelo usa `listar_tabelas_athena` e `listar_arquivos` para achar o resto.
+```json
+{
+  "versao": 3,
+  "execucao": "s3://<bucket>/arquivos_sanitizados/execucoes/20261108T042132Z-a1f332",
+  "tipo": "saneamento",
+  "aprovado_por": "usuario@empresa",
+  "aprovado_em": "2026-11-08T05:00:00+00:00",
+  "observacao": "revisado pela equipe de cadastro",
+  "materiais": 21129,
+  "novos_cadastros_ate": "2026-11-08T04:21:32+00:00",
+  "arquivos": {"base_materiais.csv": "<sha256>", "mapa_codigos.csv": "<sha256>"}
+}
+```
 
-### 3. Front (`../frontend`)
+`tipo` vale `saneamento` ou `consolidacao`. `novos_cadastros_ate` diz até que horário os novos
+cadastros já estão dentro da vigente.
 
-- `src/lib/saneamento/rotas.ts`: liberar `GET fontes` e `GET fontes/listar` no proxy.
-- `src/lib/api/tipos.ts` e `src/lib/api/saneamento-api.ts`: métodos `fontes()` e
-  `listar(endereco)` na porta `saneamento`, com leitura validada.
-- `src/features/saneamento/SaneamentoBase.tsx`, para a base e para a PDM:
-  - uma escolha de origem (`Segmented`): "Enviar do computador", "S3" ou "Athena";
-  - S3 e Athena: campo de endereço com a lista dos prefixos liberados e um seletor com os objetos ou
-    tabelas de `listar`;
-  - o valor escolhido vai direto em `entrada` e `pdm` de `iniciar`, sem passar por
-    `enviarArquivo`.
-- Atualizar `tests/unit/saneamento.test.tsx` e `docs/api.md`. A verificação é
-  `npm run verificar`.
+Novo cadastro (`novos_cadastros/2026/11/09/29384756.json`):
 
-### 4. Cuidados ao ler da nuvem
+```json
+{
+  "material": {"CODIGO_MATERIAL": "29384756", "DESCRICAO_CURTA": "...", "DESCRICAO_LONGA": "...",
+               "UNIDADE_MEDIDA": "PC", "NCM": "7318.15.00", "...": "as 15 colunas da base"},
+  "id_pdm": "PDM001",
+  "pedido": "SC-202600011",
+  "checagem_duplicidade": {"resultado": "SEM_DUPLICATA", "base_vigente_versao": 3},
+  "cadastrado_por": "usuario@empresa",
+  "cadastrado_em": "2026-11-09T13:02:11+00:00"
+}
+```
 
-- **Download quando a saída está no S3.** `GET /api/saneamentos/{id}/arquivos/{nome}` lê o objeto
-  inteiro na memória da API (o log tem ~17 MB). Com a saída no S3, troque por um redirecionamento
-  para uma URL pré-assinada (`boto3 generate_presigned_url`, poucos minutos de validade). Atualize o
-  proxy do front para aceitar o redirecionamento ou devolver a URL.
+### Formato de `base_materiais.csv`
+
+- UTF-8, separador `;`, uma linha por material, as 15 colunas da base original na mesma ordem.
+  `pipeline.read_base` já lê CSV.
+- Mapeamento a partir de cada linha de `BASE_SANITIZADA` e do cadastro sobrevivente:
+
+| Coluna | Valor |
+|---|---|
+| `CODIGO_MATERIAL` | `CODIGO_SUGERIDO` |
+| `DESCRICAO_LONGA` | `DESCRICAO_PADRAO_PDM` (com classe) ou `DESCRICAO_ORIGINAL` (sem classe) |
+| `DESCRICAO_CURTA` | gerada da descrição padrão, no máximo 40 caracteres, mesma regra de `../frontend/src/lib/pdm/descricao.ts` |
+| `UNIDADE_MEDIDA` | `UNIDADE_PDM`, ou `UNIDADE_ORIGINAL` sem classe |
+| `NCM`, `FABRICANTE`, `REFERENCIA_FABRICANTE` | da linha sanitizada |
+| `GRUPO_MERCADORIA` | `GRUPO_MERCADORIA_PDM`, ou o original sem classe |
+| `STATUS` | `STATUS_ORIGINAL` do sobrevivente |
+| `CENTRO`, `DATA_CRIACAO`, `USUARIO_CRIACAO`, `DATA_ULTIMA_MOVIMENTACAO`, `PRECO_MEDIO_UNITARIO` | do cadastro sobrevivente (ler da base de entrada pelo código) |
+| `ESTOQUE_ATUAL` | **decisão de negócio pendente**. Proposta: soma do grupo quando todos têm a mesma unidade; senão, o do sobrevivente, com aviso no `RESUMO` |
+
+### Fluxos
+
+1. **Carga inicial.** A equipe de dados sobe a extração do ERP e a PDM para `arquivos_originais/`
+   (AWS CLI ou console). Nenhum serviço grava ali.
+2. **Saneamento (botão).**
+   - O front mostra a entrada padrão: `vigente/base_materiais.csv` se existir; senão, a base mais
+     recente de `arquivos_originais/base_materiais/`. Mostra também a PDM mais recente. O usuário pode
+     trocar a escolha numa lista.
+   - Ao apertar, a API inicia o agente com `entrada` e `pdm` em `s3://`.
+   - O resultado vai para `execucoes/<sessao>/` e a auditoria para `agent_logs/<sessao>/`.
+3. **Aprovação.**
+   - Na tela de resultado, o responsável aperta "Aprovar e tornar vigente" e confirma num diálogo.
+   - A API confere a execução (`pipeline.verify`), copia `base_materiais.csv` e `.xlsx` para
+     `vigente/`, acumula o `mapa_codigos.csv` e grava `vigente.json` com `If-Match` no ETag anterior.
+     Se a vigente mudou no meio, a aprovação falha com 409 e pede para recarregar.
+4. **Novo cadastro.**
+   - O cadastro-service valida o preenchimento (PDM, atributos, NCM) e faz a checagem de duplicidade
+     contra a vigente (`vigente/base_materiais.csv` e `vigente.json`).
+   - Depois de gravar no banco dele, grava `novos_cadastros/AAAA/MM/DD/<codigo>.json` com
+     `If-None-Match: *`. Se houver outbox (`/v1/eventos`), o worker do outbox é o lugar natural para
+     isso, porque não perde gravação se o S3 cair.
+   - O código novo não pode existir na vigente nem no `mapa_codigos.csv`.
+5. **Consolidação** (agendada, por exemplo diária, ou por um botão "Consolidar novos cadastros").
+   - Lê a vigente e os `novos_cadastros/` gravados depois de `vigente.json.novos_cadastros_ate`.
+   - Confere: códigos únicos, nenhum absorvido, as 15 colunas.
+   - Grava uma execução `tipo=consolidacao` em `execucoes/<id>/`. O manifesto lista as chaves e os
+     sha256 dos novos incluídos.
+   - Promove a vigente pelo mesmo caminho da aprovação. Pode ser automática, porque cada cadastro já
+     foi validado, ou exigir aprovação.
+6. **Próximo saneamento.** Usa `vigente/base_materiais.csv` como entrada, e o ciclo recomeça.
+
+### O que já funciona só com configuração
+
+Com o bucket criado e os arquivos em `arquivos_originais/`, o `.env` do serviço fica assim:
+
+```
+SANEAMENTO_PREFIXOS=s3://<bucket>/arquivos_originais,s3://<bucket>/arquivos_sanitizados,s3://<bucket>/agent_logs
+SANEAMENTO_PDM=s3://<bucket>/arquivos_originais/pdm/v1/03_padrao_cadastro_PDM.xlsx
+SANEAMENTO_SAIDA=s3://<bucket>/arquivos_sanitizados/execucoes
+SANEAMENTO_AUDITORIA=s3://<bucket>/agent_logs
+AWS_DEFAULT_REGION=sa-east-1     # credenciais pela cadeia padrão; em produção, papel IAM
+```
+
+Assim:
+- `uv run saneamento sanear --entrada s3://<bucket>/arquivos_originais/base_materiais/2026-11-08/01_base_materiais.xlsx --pdm ... --saida s3://<bucket>/arquivos_sanitizados/execucoes/teste1`
+  já funciona;
+- o agente grava em `execucoes/<sessao>/` e a auditoria em `agent_logs/<sessao>/`;
+- `POST /api/saneamentos` com `entrada` e `pdm` em `s3://` já funciona.
+
+O que falta: o front ainda exige envio de arquivo, e não existem `base_materiais.csv`, a vigente, a
+aprovação, os novos cadastros nem a consolidação.
+
+### Plano de implementação
+
+Cada fase termina com `uv run pytest`, `uv run ruff check src tests`, `uv run pytest -m dados` (o
+resultado esperado não pode mudar) e, no front, `npm run verificar`. Testes de S3 usam `moto` com
+`mock_aws`. O moto pode não implementar `IfMatch`/`IfNoneMatch`: se não implementar, teste a lógica
+de conflito trocando o cliente S3 por um falso, no padrão de `tests/test_athena.py::test_consulta_com_falha`.
+
+**Fase 0: infraestrutura** (de preferência em IaC no repositório de infra; abaixo, o equivalente em
+AWS CLI):
+
+```bash
+B=dogmode-materiais-<conta>; R=sa-east-1
+aws s3api create-bucket --bucket $B --region $R --create-bucket-configuration LocationConstraint=$R
+aws s3api put-public-access-block --bucket $B --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-versioning --bucket $B --versioning-configuration Status=Enabled
+aws s3api put-bucket-encryption --bucket $B --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+for p in arquivos_originais/ arquivos_sanitizados/ agent_logs/; do aws s3api put-object --bucket $B --key $p; done
+aws s3 cp data/01_base_materiais.xlsx s3://$B/arquivos_originais/base_materiais/2026-11-08/01_base_materiais.xlsx
+aws s3 cp data/03_padrao_cadastro_PDM.xlsx s3://$B/arquivos_originais/pdm/v1/03_padrao_cadastro_PDM.xlsx
+```
+
+- Regras de ciclo de vida, para a equipe definir:
+  - `agent_logs/` e `execucoes/` não aprovadas vão para uma classe mais barata depois de 90 dias;
+  - versões não correntes expiram depois de N dias, exceto em `vigente/`.
+- Pronto quando: os comandos de "O que já funciona só com configuração" rodam contra a conta real e
+  o `verificar` dá válido.
+
+**Fase 1: ler do S3, sem envio pelo front.**
+- `src/api.py`:
+  - `GET /api/fontes` devolve as entradas sugeridas:
+    - base: a vigente, se houver, senão o objeto mais recente de `arquivos_originais/base_materiais/`;
+    - PDM: a mais recente de `arquivos_originais/pdm/`;
+    - mais as listas para escolha.
+  - `GET /api/fontes/listar?endereco=...` sempre passa por `storage.check_allowed`.
+  - Nova variável `SANEAMENTO_ENVIO_ARQUIVOS` (padrão `0`): com `0`, `POST /api/arquivos` responde
+    404. O envio continua só para uso local.
+  - Novas variáveis `SANEAMENTO_ORIGINAIS` e `SANEAMENTO_VIGENTE`, com os prefixos de originais e da
+    vigente.
+- `src/storage/s3.py`: listagem com `LastModified`, para achar o mais recente.
+- Download com a saída no S3: `GET /api/saneamentos/{id}/arquivos/{nome}` responde 307 para uma URL
+  pré-assinada (`generate_presigned_url`, 5 minutos), em vez de ler 17 MB na memória.
+- Front (`../frontend`):
+  - `src/lib/saneamento/rotas.ts`: liberar `GET fontes` e `GET fontes/listar`;
+  - porta `saneamento`: acrescentar `fontes()` e `listar()`;
+  - `SaneamentoBase.tsx`: trocar `EnvioArquivo` por "Entrada" e "PDM" já preenchidos com a sugestão
+    (endereço em monoespaçada, origem "S3") e um botão "Trocar" que abre a lista;
+  - o proxy precisa repassar o 307 sem segui-lo (`redirect: "manual"`, como já faz) e manter o
+    header `Location`.
+- Pronto quando: o botão saneia um arquivo de `arquivos_originais/` sem nenhum upload, e a saída
+  aparece em `execucoes/<sessao>/`.
+
+**Fase 2: `base_materiais.csv` na saída.**
+- `src/pipeline/pipeline.py`:
+  - gerar o CSV no `build_outputs`, com o mapeamento da tabela acima;
+  - acrescentar o arquivo em `OUTPUTS` e no manifesto, e conferir no `verify`;
+  - lembrar que a lista de arquivos de saída do front (`ARQUIVOS_SANEAMENTO` em `rotas.ts`) e o
+    `test_sanear_s3` mudam junto.
+- Teste: o CSV relido por `read_base` dá o mesmo número de materiais da `BASE_SANITIZADA`, com
+  códigos únicos.
+- Teste: sanear de novo o próprio CSV não consolida mais nada, porque as duplicatas já saíram.
+  Esse teste prova que o ciclo fecha.
+
+**Fase 3: aprovação e vigente.**
+- `src/storage`:
+  - `write(..., se_nao_existir=True)` com `IfNoneMatch="*"`;
+  - `write(..., etag=...)` com `IfMatch`;
+  - `head(uri)` para ler o ETag;
+  - no backend local, o equivalente com `os.open(O_EXCL)` e comparação de hash.
+- `src/api.py`:
+  - `POST /api/saneamentos/{id}/aprovar` com `{"responsavel", "observacao"}` (o responsável virá da
+    identidade do gateway quando houver login). Valida, copia para `vigente/`, acumula o mapa e grava
+    `vigente.json` com `If-Match`. Responde 409 se a vigente mudou e 422 se a verificação falhar;
+  - `GET /api/vigente` devolve o conteúdo de `vigente.json`.
+- CLI: `uv run saneamento aprovar <sessao> --responsavel ...`.
+- Front: botão "Aprovar e tornar vigente" no `Resultado.tsx`, com `Dialog` e campo de observação, e
+  um selo "Vigente vN" quando a execução for a vigente.
+- Pronto quando: aprovar troca a vigente, aprovar duas vezes ao mesmo tempo deixa uma só vencedora, e
+  o histórico fica em `vigente/historico/`.
+
+**Fase 4: novos cadastros** (no cadastro-service, outro repositório; aqui fica o contrato).
+- A checagem de duplicidade do cadastro passa a usar a vigente. Recarrega quando
+  `vigente.json.versao` mudar.
+- Depois de gravar, escreve `novos_cadastros/AAAA/MM/DD/<codigo>.json` (formato acima) com
+  `If-None-Match: *`. Se o código já existir no S3, trata como erro, nunca sobrescreve.
+- Permissão IAM só para `PutObject` em `arquivos_sanitizados/novos_cadastros/*` e `GetObject` em
+  `arquivos_sanitizados/vigente/*`.
+
+**Fase 5: consolidação e ciclo.**
+- `src/pipeline/consolidar.py` com `consolidar(vigente, novos_prefixo, saida)`:
+  - lê a vigente e os novos depois de `novos_cadastros_ate`;
+  - confere códigos únicos e nenhum absorvido;
+  - grava a execução `tipo=consolidacao` com manifesto (chaves e hashes dos novos) e log.
+- CLI `uv run saneamento consolidar` e rota `POST /api/consolidacoes`, para disparar por agenda
+  (EventBridge, cron) ou por botão.
+- Opcional: ferramenta MCP `consolidar_novos_cadastros`, para o agente poder fazer isso por pedido.
+- O próximo saneamento usa a vigente, conforme a Fase 1.
+- Pronto quando: um cadastro novo aparece na vigente depois da consolidação, entra no saneamento
+  seguinte e um duplicado proposital dele é consolidado.
+
+**Fase 6 (opcional): consulta no Athena.**
+- Publicar `vigente/base_materiais.csv` e `novos_cadastros/` como tabelas no Glue. O publicador
+  `athena.register` já existe para Parquet. Criar a view
+  `base_atual = vigente UNION ALL novos ainda não consolidados`.
+- Assim, a base atual fica consultável em tempo real, sem esperar a consolidação.
+
+### Permissões IAM (papel do saneamento-service)
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::<bucket>",
+   "Condition": {"StringLike": {"s3:prefix": ["arquivos_originais/*", "arquivos_sanitizados/*", "agent_logs/*"]}}},
+  {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::<bucket>/*"},
+  {"Effect": "Allow", "Action": "s3:PutObject", "Resource": [
+    "arn:aws:s3:::<bucket>/arquivos_sanitizados/execucoes/*",
+    "arn:aws:s3:::<bucket>/arquivos_sanitizados/vigente/*",
+    "arn:aws:s3:::<bucket>/agent_logs/*"]},
+  {"Effect": "Deny", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": "arn:aws:s3:::<bucket>/*"},
+  {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::<bucket>/arquivos_originais/*"}
+]}
+```
+
+- `vigente/*` só é gravado pela rota de aprovação e pela consolidação. Para separar isso também na
+  AWS, rode esses dois num papel próprio.
+- O front não tem nenhuma permissão na AWS: tudo passa pela API.
+
+### Decisões pendentes
+
+- Quem aprova um saneamento e se a consolidação de novos cadastros é automática.
+- Regra de `ESTOQUE_ATUAL` (e de `CENTRO`) nos materiais consolidados.
+- Por quanto tempo guardar `agent_logs/`, as execuções não aprovadas e as versões antigas.
+- Se a vigente também vira tabela no Athena (Fase 6) ou fica só em CSV.
+
+### Cuidados
+
 - **Base grande no Athena.** `athena.query` pagina `GetQueryResults` (1.000 linhas por página).
-  Funciona para dezenas de milhares de linhas. Para milhões, use `UNLOAD` para Parquet no S3 e leia o
-  Parquet com pandas.
-- **Tipos.** Tudo é lido como texto. Uma coluna numérica no Athena (ex.: `codigo_material bigint`)
+  Funciona para dezenas de milhares de linhas. Para milhões, use `UNLOAD` para Parquet no S3.
+- **Tipos.** Tudo é lido como texto. Uma coluna numérica (ex.: `codigo_material bigint` no Athena)
   ainda não foi testada: cuidado com zeros à esquerda.
-- **Rastreabilidade.** O manifesto registra o URI e o sha256 do conteúdo lido, mais o id de cada
-  consulta do Athena. Mantenha isso, porque é o que permite auditar de onde veio cada saneamento.
-- **Segurança.**
-  - Com S3 e Athena liberados, `SANEAMENTO_PREFIXOS` passa a ser o controle de acesso aos dados:
-    libere só os prefixos e bancos necessários;
-  - ponha autenticação na API (gateway/`auth-service`) antes de expô-la fora da rede interna.
+- **Rastreabilidade.** O manifesto registra o URI e o sha256 do que foi lido, mais o id de cada
+  consulta do Athena. Mantenha isso em todas as fases, porque é o que permite auditar de onde veio
+  cada vigente.
+- **Segurança.** `SANEAMENTO_PREFIXOS` é o controle de acesso aos dados dentro do serviço. Ponha
+  autenticação na API (gateway/`auth-service`) antes de expô-la fora da rede interna. O nome de quem
+  aprova deve vir da identidade autenticada, não de um campo livre.
+
+### Alternativa: base e PDM no Athena
+
+O código também lê a base de `athena://banco/tabela` e a PDM de `athena://banco[/prefixo]`, com
+uma tabela por aba em minúsculas. Com `athena://materiais/pdm`, as tabelas são:
+- `pdm_classes`, `pdm_atributos`;
+- `pdm_grupos_mercadoria`, `pdm_unidades`, `pdm_ncm_referencia`;
+- `pdm_substantivos_sobressalentes`, `pdm_substantivos_conexoes`;
+- `pdm_regras_gerais`.
+
+Todas são obrigatórias e têm as colunas em `string`. Para usar, libere `athena://materiais` em
+`SANEAMENTO_PREFIXOS`. Defina também `ATHENA_OUTPUT` e dê ao papel as permissões de Athena
+(`StartQueryExecution`, `GetQueryExecution`, `GetQueryResults` e `StopQueryExecution`) e de Glue
+(`GetDatabase`, `GetTables` e `GetTable`).
