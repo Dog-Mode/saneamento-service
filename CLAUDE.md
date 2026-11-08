@@ -61,7 +61,7 @@ uv run ruff check src tests
 ```
 
 Para testar com o front: suba a API com `SANEAMENTO_PROVEDOR=claude SANEAMENTO_PREFIXOS=data,runs uv run saneamento api`
-e, em `../frontend`, rode `SANEAMENTO_URL=http://127.0.0.1:8000 npm run dev`. A tela fica em
+e, em `../frontend`, rode `GATEWAY_URL=http://127.0.0.1:8080 npm run dev`. A tela fica em
 `http://localhost:3000/saneamento`. O Node 24 está em `~/.local/node-v24/bin`, que não está no PATH
 por padrão.
 
@@ -234,4 +234,4 @@ Hoje a API não tem rota de listagem para o front: só o agente lista, via MCP. 
 - **Segurança.**
   - Com S3 e Athena liberados, `SANEAMENTO_PREFIXOS` passa a ser o controle de acesso aos dados:
     libere só os prefixos e bancos necessários;
-  - ponha autenticação na API (gateway/`auth-service`) antes de expô-la fora da rede interna.
+  - mantenha a API interna e configure o token compartilhado com o gateway; Cognito autentica User.
